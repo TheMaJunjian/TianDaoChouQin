@@ -1025,7 +1025,10 @@
         scrollY: Math.round(window.scrollY),
         anchorBottomBefore: Math.round(measurement.anchor.getBoundingClientRect().bottom)
       });
-      measurement.anchor.scrollIntoView({ block: 'end', inline: 'nearest', behavior: 'auto' });
+      var targetScrollY = window.scrollY +
+        measurement.anchor.getBoundingClientRect().bottom -
+        (measurement.viewportBottom - measurement.margin);
+      window.scrollTo({ top: targetScrollY, behavior: 'smooth' });
       clearNativeFocusMargin(measurement);
     } else {
       session.stableFrames += 1;
