@@ -962,7 +962,8 @@
 
   function isNativeFocusVisible(measurement) {
     var rect = measurement.anchor.getBoundingClientRect();
-    return rect.bottom <= measurement.viewportBottom - measurement.margin + 3 &&
+    var targetBottom = measurement.viewportBottom - measurement.margin;
+    return Math.abs(rect.bottom - targetBottom) <= 3 &&
       rect.top >= measurement.viewportTop - 3;
   }
 
