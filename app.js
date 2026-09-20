@@ -848,6 +848,7 @@
   var nativeFocusSession = null;
   var nativeFocusNextSessionId = 0;
   var NATIVE_FOCUS_QUIET_MS = 140;
+  var NATIVE_FOCUS_STABLE_GRACE_MS = 320;
   var NATIVE_FOCUS_MAX_MS = 1800;
 
   function getControlScrollGroup(control) {
@@ -930,11 +931,13 @@
     var viewport = window.visualViewport;
     var viewportBottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
     debugEvent('nativeFocus.stable', {
+      id: nativeFocusSession && nativeFocusSession.id,
       anchor: measurement.anchor.id,
       scrollY: Math.round(window.scrollY),
       anchorBottom: Math.round(rect.bottom),
       viewportBottom: Math.round(viewportBottom),
-      gap: Math.round(viewportBottom - rect.bottom)
+      gap: Math.round(viewportBottom - rect.bottom),
+      changeCount: nativeFocusSession && nativeFocusSession.changeCount
     });
   }
 
@@ -943,10 +946,18 @@
     if (!session) { return; }
     if (session.frame !== null) { window.cancelAnimationFrame(session.frame); }
     if (session.quietTimer !== null) { window.clearTimeout(session.quietTimer); }
+    if (session.stableTimer !== null) { window.clearTimeout(session.stableTimer); }
     if (session.deadlineTimer !== null) { window.clearTimeout(session.deadlineTimer); }
     clearNativeFocusMargin(session.measurement);
+    debugEvent('nativeFocus.end', {
+      reason: reason,
+      id: session.id,
+      control: session.control && session.control.id,
+      stableFrames: session.stableFrames,
+      changeCount: session.changeCount,
+      scrollCount: session.scrollCount
+    });
     nativeFocusSession = null;
-    debugEvent('nativeFocus.end', { reason: reason });
   }
 
   function isNativeFocusVisible(measurement) {
@@ -961,6 +972,13 @@
     session.frame = null;
     var quietRemaining = NATIVE_FOCUS_QUIET_MS - (performance.now() - session.lastChangeAt);
     if (quietRemaining > 0) {
+      debugEvent('nativeFocus.wait', {
+        id: session.id,
+        control: session.control.id,
+        remaining: Math.round(quietRemaining),
+        changeCount: session.changeCount,
+        scrollCount: session.scrollCount
+      });
       if (session.quietTimer === null) {
         session.quietTimer = window.setTimeout(function () {
           session.quietTimer = null;
@@ -980,10 +998,27 @@
       return;
     }
     session.measurement = measurement;
-    if (!isNativeFocusVisible(measurement)) {
+    var visible = isNativeFocusVisible(measurement);
+    var anchorRect = measurement.anchor.getBoundingClientRect();
+    debugEvent('nativeFocus.measure', {
+      id: session.id,
+      control: session.control.id,
+      anchor: measurement.anchor.id,
+      visible: visible,
+      stableFrames: session.stableFrames,
+      scrollY: Math.round(window.scrollY),
+      anchorTop: Math.round(anchorRect.top),
+      anchorBottom: Math.round(anchorRect.bottom),
+      viewportTop: Math.round(measurement.viewportTop),
+      viewportBottom: Math.round(measurement.viewportBottom),
+      targetBottom: Math.round(measurement.viewportBottom - measurement.margin)
+    });
+    if (!visible) {
       session.stableFrames = 0;
       measurement.anchor.style.scrollMarginBlockEnd = measurement.margin + 'px';
+      session.scrollCount += 1;
       debugEvent('nativeFocus.scroll', {
+        id: session.id,
         control: session.control.id,
         anchor: measurement.anchor.id,
         scrollY: Math.round(window.scrollY),
@@ -993,10 +1028,22 @@
       clearNativeFocusMargin(measurement);
     } else {
       session.stableFrames += 1;
+      debugEvent('nativeFocus.stable-frame', {
+        id: session.id,
+        control: session.control.id,
+        stableFrames: session.stableFrames
+      });
     }
     if (session.stableFrames >= 2) {
       debugNativeFocusStable(measurement);
-      cancelNativeFocusSession('stable');
+      if (session.stableTimer === null) {
+        session.stableTimer = window.setTimeout(function () {
+          session.stableTimer = null;
+          if (nativeFocusSession && nativeFocusSession.id === session.id && session.stableFrames >= 2) {
+            cancelNativeFocusSession('stable');
+          }
+        }, NATIVE_FOCUS_STABLE_GRACE_MS);
+      }
       return;
     }
     session.frame = window.requestAnimationFrame(calibrateNativeFocusSession);
@@ -1004,6 +1051,12 @@
 
   function scheduleNativeFocusCalibration() {
     if (!nativeFocusSession || nativeFocusSession.frame !== null) { return; }
+    debugEvent('nativeFocus.schedule', {
+      id: nativeFocusSession.id,
+      control: nativeFocusSession.control.id,
+      changeCount: nativeFocusSession.changeCount,
+      scrollCount: nativeFocusSession.scrollCount
+    });
     nativeFocusSession.frame = window.requestAnimationFrame(calibrateNativeFocusSession);
   }
 
@@ -1019,8 +1072,11 @@
       moved: false,
       lastChangeAt: performance.now(),
       stableFrames: 0,
+      changeCount: 0,
+      scrollCount: 0,
       frame: null,
       quietTimer: null,
+      stableTimer: null,
       deadlineTimer: null,
       measurement: null
     };
@@ -1039,12 +1095,25 @@
 
   function markNativeFocusViewportChange() {
     if (!nativeFocusSession) { return; }
+    nativeFocusSession.changeCount += 1;
     nativeFocusSession.lastChangeAt = performance.now();
     nativeFocusSession.stableFrames = 0;
+    if (nativeFocusSession.stableTimer !== null) {
+      window.clearTimeout(nativeFocusSession.stableTimer);
+      nativeFocusSession.stableTimer = null;
+    }
     if (nativeFocusSession.quietTimer !== null) {
       window.clearTimeout(nativeFocusSession.quietTimer);
       nativeFocusSession.quietTimer = null;
     }
+    debugEvent('nativeFocus.change', {
+      id: nativeFocusSession.id,
+      control: nativeFocusSession.control.id,
+      changeCount: nativeFocusSession.changeCount,
+      scrollY: Math.round(window.scrollY),
+      viewportHeight: window.visualViewport && Math.round(window.visualViewport.height),
+      viewportOffsetTop: window.visualViewport && Math.round(window.visualViewport.offsetTop)
+    });
     scheduleNativeFocusCalibration();
   }
 
@@ -3459,6 +3528,7 @@
   }, { passive: true });
   window.addEventListener('resize', function () {
     var debugStart = debugStepStart();
+    markNativeFocusViewportChange();
     updatePolishFloat();
     debugStepEnd('window.resize.updatePolishFloat', debugStart, { width: window.innerWidth, height: window.innerHeight });
   });
