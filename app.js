@@ -50,6 +50,30 @@
   ];
   var MAIN_QUEST_TOTAL_LABEL = 'TREE(3)';
 
+  var MEMORY_REMINDER = {
+    id: 'system-memory-reminder', title: '记忆',
+    desc: [
+      '在随时可以搜索和问 AI 的时代，值得花精力装进大脑的知识只有三类：紧急时刻来不及查的、作为“思维索引”帮你决定该查什么的、以及构成你个人表达与判断底色的。',
+      '一、保命与应急常识（断网、慌乱时必须秒级反应）',
+      '个人与亲友底牌： 至少 2 个至亲的手机号、自己与家人的身份证号、血型、严重过敏史及基础病史。手机没电或丢失时，这些信息能救命。',
+      '核心急救动作： 成人心肺复苏（CPR）的按压位置、深度（5-6 厘米）和频率（100-120 次/分）；海姆立克急救法的操作手法；灭火器口诀（提、拔、握、压）；烧烫伤“冲脱泡盖送”的顺序。',
+      '基础避险原则： 火灾浓烟中低姿弯腰而非盲目跳楼；遇到踩踏时的护胸姿势；溺水、触电时先确保自身安全再施救的底线。',
+      '二、思维骨架与高频工具（知道“有什么”，才知道“查什么”）',
+      '心算与数量级直觉： 常用乘法与百分比估算、复利估算的 72 法则（72 除以年化收益率 ≈ 本金翻倍年数）、常用单位换算（公里/英里、摄氏/华氏、斤/千克）。更重要的是对宏观数字有量级感（比如一个城市的人口、一台车的重量、一笔钱的购买力），这能帮你瞬间识破离谱的假新闻和骗局。',
+      '逻辑与认知偏差清单： 熟记最常见的逻辑谬误（稻草人、滑坡谬误、偷换概念）和认知陷阱（幸存者偏差、沉没成本、确认偏误）。遇到争论或做重大决策时，大脑能自动弹出警报。',
+      '粗略的时空坐标系： 中国主要朝代和世界史关键节点的先后顺序（知道“谁在谁前面”即可，不必背具体年份），以及中国主要省份、世界各大洲、核心海峡和主要国家的大致相对位置。这是理解新闻、历史和商业信息的底层地图。',
+      '三、语言与审美底色（外包给工具就失去了个人质感）',
+      '母语的“高精度词库”： 不必盲目背诵整本唐诗三百首，但应该背下二三十首真正打动你的诗词、经典名句或散文段落，以及精准的成语。当你看到壮阔风景、经历情绪波动或需要一针见血地表达观点时，脑中直接浮现的句子决定了你的表达深度。',
+      '外语的核心高频词： 如果需要用到英语或其他外语，最核心的 2000-3000 个高频词和基础句型必须内化。凡是每读一句都要停下来查词典的语言，都无法形成流畅的思考。',
+      '四、个人生活与人际底线（决定日常运转的流畅度）',
+      '数字安全主钥匙： 密码管理器的唯一主密码、核心银行卡密码，以及重要账号的应急恢复路径。',
+      '核心圈层的关键信息： 父母、伴侣、挚友的生日、饮食忌口、核心雷区与偏好。这些细节记在心里比记在备忘录里更有温度。',
+      '自己的行为熔断机制： 三到五条写死在脑子里的个人原则（例如：大额消费前强制冷静 24 小时、情绪上头时不发消息、绝不触碰的财务或人际红线）。',
+      '记忆的本质不是把大脑当成硬盘去存海量冷数据，而是把大脑打造成一块高速缓存——只放那些高频调用、关键时刻能救命、或者能帮你更快索引外部世界的核心模块。'
+    ].join('\n\n'),
+    status: 'open', rewardAttr: 1, rewardAchievement: 1, completionCount: 0
+  };
+
   /* 主线任务指引：由开发者自定义，与上面的线索一一对应；留空则提示「暂无提示」。 */
   var MAIN_QUEST_GUIDES = [
     '',
@@ -115,6 +139,7 @@
         hiddenSkillListCollapsed: false,
         hiddenAchievementListCollapsed: false,
         hiddenSideQuestListCollapsed: false,
+        expandedQuestDescriptionIds: [],
         achievementListCollapsed: false,
         logScrollTop: 0,
         noticeScrollTop: 0,
@@ -261,7 +286,8 @@
     'reviewPeriod', 'reviewAnchor', 'reviewSkill', 'reviewRange', 'reviewSummary', 'reviewChart', 'reviewQuery', 'reviewKind',
     'reviewStart', 'reviewEnd', 'reviewTrash', 'reviewClear', 'reviewCount', 'reviewResults', 'reviewPrevious', 'reviewNext', 'reviewPage',
     'mainQuestBody', 'sideQuestForm', 'sideTitle', 'sideDesc', 'sideRewardAttr', 'sideRewardAchievement',
-    'sideQuestList', 'hiddenSideQuestsBlock', 'hiddenSideQuestToggle', 'hiddenSideQuestList', 'noticeView', 'clearNotices',
+    'sideQuestsCard', 'sideQuestList',
+    'hiddenSideQuestsBlock', 'hiddenSideQuestToggle', 'hiddenSideQuestList', 'noticeView', 'clearNotices',
     'eggMask', 'eggCount', 'eggClose', 'eggPause', 'eggBoost'
   ].forEach(function (id) {
     el[id] = document.getElementById(id);
@@ -638,10 +664,15 @@
       merged.achievements = Array.isArray(parsed.achievements) ? parsed.achievements.filter(function (item) {
         return item && typeof item === 'object' && typeof item.name === 'string' && Number.isFinite(Number(item.points));
       }).map(function (item) {
-        return Object.assign({}, item, {
+        var achievement = Object.assign({}, item, {
           id: typeof item.id === 'string' && item.id ? item.id : uid(),
           points: Number(item.points)
         });
+        if (achievement.questId === MEMORY_REMINDER.id) {
+          achievement.name = MEMORY_REMINDER.title;
+          achievement.desc = MEMORY_REMINDER.desc;
+        }
+        return achievement;
       }) : base.achievements;
     });
     safe(function () {
@@ -685,6 +716,10 @@
       merged.quests.mainProgress = Math.max(0, Math.min(99, Math.floor(Number(merged.quests.mainProgress) || 0)));
       merged.quests.side.forEach(function (item) {
         item.progress = Math.max(0, Math.min(99, Math.floor(Number(item.progress) || 0)));
+        if (item.id === MEMORY_REMINDER.id) {
+          item.title = MEMORY_REMINDER.title;
+          item.desc = MEMORY_REMINDER.desc;
+        }
       });
     });
     safe(function () {
@@ -708,6 +743,11 @@
         'hiddenSideQuestListCollapsed', 'achievementListCollapsed'].forEach(function (key) {
         merged.ui[key] = parsedUi[key] === true;
       });
+      if (Array.isArray(parsedUi.expandedQuestDescriptionIds)) {
+        merged.ui.expandedQuestDescriptionIds = Array.from(new Set(parsedUi.expandedQuestDescriptionIds.filter(function (id) {
+          return typeof id === 'string' && id.length > 0;
+        })));
+      }
       var logScrollTop = Number(parsedUi.logScrollTop);
       merged.ui.logScrollTop = Number.isFinite(logScrollTop) ? Math.max(0, logScrollTop) : base.ui.logScrollTop;
       var noticeScrollTop = Number(parsedUi.noticeScrollTop);
@@ -5726,64 +5766,58 @@
     refreshAll();
   });
 
-  el.sideQuestList.addEventListener('click', function (event) {
-    var target = event.target;
-    var id = target.getAttribute && (
-      target.getAttribute('data-accept') || target.getAttribute('data-submit') || target.getAttribute('data-del-quest') || target.getAttribute('data-hide-quest')
-    );
+  el.sideQuestsCard.addEventListener('click', function (event) {
+    var target = event.target.closest('button');
+    if (!target) { return; }
+    if (target.hasAttribute('data-quest-description')) {
+      var descriptionQuestId = target.dataset.questDescription;
+      var expandedIds = state.ui.expandedQuestDescriptionIds;
+      var expand = !expandedIds.includes(descriptionQuestId);
+      if (expand) { expandedIds.push(descriptionQuestId); }
+      else { state.ui.expandedQuestDescriptionIds = expandedIds.filter(function (id) { return id !== descriptionQuestId; }); }
+      document.getElementById(target.getAttribute('aria-controls')).hidden = !expand;
+      target.setAttribute('aria-expanded', String(expand));
+      target.textContent = expand ? '收起描述' : '展开描述';
+      persistUi();
+      return;
+    }
+    var id = target.getAttribute('data-accept') || target.getAttribute('data-submit') || target.getAttribute('data-del-quest') ||
+      target.getAttribute('data-hide-quest') || target.getAttribute('data-show-quest');
     if (!id) { return; }
-    var quest = state.quests.side.filter(function (q) { return q.id === id; })[0];
+    var quest = state.quests.side.find(function (q) { return q.id === id; });
+    var isNewReminder = !quest && id === MEMORY_REMINDER.id && target.hasAttribute('data-accept');
+    if (isNewReminder) { quest = Object.assign({}, MEMORY_REMINDER); }
     if (!quest) { return; }
 
     if (target.hasAttribute('data-accept')) {
-      if (!commitChange(function () { quest.status = 'accepted'; })) { return; }
+      if (quest.status === 'accepted') { return; }
+      if (!commitChange(function () {
+        quest.status = 'accepted';
+        if (isNewReminder) { state.quests.side.push(quest); }
+      })) { return; }
       var blessing = SIDE_QUEST_BLESSINGS[Math.floor(Math.random() * SIDE_QUEST_BLESSINGS.length)];
       toast('已领取支线任务【' + quest.title + '】，祝宿主' + blessing + '。', { level: 'SYSTEM' });
     } else if (target.hasAttribute('data-submit') && quest.status === 'accepted') {
       openTaskSubmitModal({ kind: 'side', title: quest.title, desc: quest.desc, progress: quest.progress, quest: quest });
       return;
     } else if (target.hasAttribute('data-del-quest')) {
-      openConfirmModal('确认删除支线任务【' + quest.title + '】？已获得的奖励和成就不会撤销。', function () {
-        if (!commitChange(function () { state.quests.side = state.quests.side.filter(function (q) { return q.id !== id; }); })) { return; }
-        toast('支线任务【' + quest.title + '】已删除。', { level: 'SYSTEM' });
+      var resetReminder = id === MEMORY_REMINDER.id;
+      var message = resetReminder
+        ? '确认重置支线任务【' + quest.title + '】？进展和完成次数将清零，任务将回到已发布列表供重新领取。'
+        : '确认删除支线任务【' + quest.title + '】？';
+      openConfirmModal(message + '已获得的奖励和成就会保留。', function () {
+        if (!commitChange(function () {
+          state.quests.side = state.quests.side.filter(function (q) { return q.id !== id; });
+          state.ui.expandedQuestDescriptionIds = state.ui.expandedQuestDescriptionIds.filter(function (questId) { return questId !== id; });
+        })) { return; }
+        toast('支线任务【' + quest.title + '】' + (resetReminder ? '已重置，可重新领取。' : '已删除。'), { level: 'SYSTEM' });
         refreshAll();
       });
       return;
-    } else if (target.hasAttribute('data-hide-quest')) {
-      if (!commitChange(function () { quest.hidden = true; })) { return; }
-      toast('支线任务【' + quest.title + '】已隐藏。', { level: 'SYSTEM' });
-    }
-    refreshAll();
-  });
-
-  el.hiddenSideQuestList.addEventListener('click', function (event) {
-    var target = event.target;
-    var id = target.getAttribute && (
-      target.getAttribute('data-accept') || target.getAttribute('data-submit') || target.getAttribute('data-del-quest') || target.getAttribute('data-show-quest')
-    );
-    if (!id) { return; }
-    var quest = state.quests.side.filter(function (q) { return q.id === id; })[0];
-    if (!quest) { return; }
-    if (target.hasAttribute('data-show-quest')) {
-      if (!commitChange(function () { quest.hidden = false; })) { return; }
-      toast('支线任务【' + quest.title + '】已重新显示。', { level: 'SYSTEM' });
-      refreshAll();
-      return;
-    }
-    if (target.hasAttribute('data-accept')) {
-      if (!commitChange(function () { quest.status = 'accepted'; })) { return; }
-      var hiddenBlessing = SIDE_QUEST_BLESSINGS[Math.floor(Math.random() * SIDE_QUEST_BLESSINGS.length)];
-      toast('已领取支线任务【' + quest.title + '】，祝宿主' + hiddenBlessing + '。', { level: 'SYSTEM' });
-    } else if (target.hasAttribute('data-submit') && quest.status === 'accepted') {
-      openTaskSubmitModal({ kind: 'side', title: quest.title, desc: quest.desc, progress: quest.progress, quest: quest });
-      return;
-    } else if (target.hasAttribute('data-del-quest')) {
-      openConfirmModal('确认删除支线任务【' + quest.title + '】？已获得的奖励和成就不会撤销。', function () {
-        if (!commitChange(function () { state.quests.side = state.quests.side.filter(function (q) { return q.id !== id; }); })) { return; }
-        toast('支线任务【' + quest.title + '】已删除。', { level: 'SYSTEM' });
-        refreshAll();
-      });
-      return;
+    } else if (target.hasAttribute('data-hide-quest') || target.hasAttribute('data-show-quest')) {
+      var hide = target.hasAttribute('data-hide-quest');
+      if (!commitChange(function () { quest.hidden = hide; })) { return; }
+      toast('支线任务【' + quest.title + '】' + (hide ? '已隐藏。' : '已重新显示。'), { level: 'SYSTEM' });
     }
     refreshAll();
   });
@@ -5797,25 +5831,21 @@
   function renderSideQuests() {
     var visibleQuests = state.quests.side.filter(function (q) { return q.hidden !== true; });
     var hiddenQuests = state.quests.side.filter(function (q) { return q.hidden === true; });
-    if (!visibleQuests.length) {
-      el.sideQuestList.innerHTML = '<li class="empty">暂无支线任务，快给自己安排一个吧。</li>';
-    } else {
-      el.sideQuestList.innerHTML = visibleQuests.map(function (q) {
-        return renderSideQuestItem(q, false);
-      }).join('');
-    }
+    var hasReminder = state.quests.side.some(function (q) { return q.id === MEMORY_REMINDER.id; });
+    if (!hasReminder) { visibleQuests.push(MEMORY_REMINDER); }
+    el.sideQuestList.innerHTML = visibleQuests.length ? visibleQuests.map(renderSideQuestItem).join('')
+      : '<li class="empty">所有支线任务都已隐藏。</li>';
     el.hiddenSideQuestsBlock.classList.toggle('hidden', !hiddenQuests.length);
     if (hiddenQuests.length) {
-      el.hiddenSideQuestList.innerHTML = hiddenQuests.map(function (q) {
-        return renderSideQuestItem(q, true);
-      }).join('');
+      el.hiddenSideQuestList.innerHTML = hiddenQuests.map(renderSideQuestItem).join('');
       renderHiddenSideQuestToggle();
     } else {
       el.hiddenSideQuestList.innerHTML = '';
     }
   }
 
-  function renderSideQuestItem(q, isHidden) {
+  function renderSideQuestItem(q, index) {
+      var isHidden = q.hidden === true;
       var statusLabel = { open: '未领取', accepted: '进行中', done: '已完成' }[q.status];
       var completionCount = Math.max(0, Math.floor(Number(q.completionCount) || 0));
       var actions = '';
@@ -5825,11 +5855,20 @@
         actions = '<button type="button" class="btn ghost" data-accept="' + escapeHtml(q.id) + '">' +
           (q.status === 'done' ? '重新领取' : '领取任务') + '</button>';
       } else if (q.status === 'accepted') {
-        actions = '<button type="button" class="btn" data-submit="' + escapeHtml(q.id) + '">提交任务</button>' +
-          '';
+        actions = '<button type="button" class="btn" data-submit="' + escapeHtml(q.id) + '">提交任务</button>';
       }
-      actions += '<button type="button" class="btn ghost" data-' + (isHidden ? 'show' : 'hide') + '-quest="' + escapeHtml(q.id) + '">' + (isHidden ? '显示任务' : '隐藏任务') + '</button>';
-      actions += '<button type="button" class="btn ghost danger" data-del-quest="' + escapeHtml(q.id) + '">删除任务</button>';
+      if (typeof q.desc === 'string' && q.desc.trim()) {
+        var panelId = (isHidden ? 'hiddenQuestDesc-' : 'sideQuestDesc-') + index;
+        var expanded = state.ui.expandedQuestDescriptionIds.includes(q.id);
+        actions += '<button type="button" class="btn ghost" data-quest-description="' + escapeHtml(q.id) +
+          '" aria-controls="' + panelId + '" aria-expanded="' + expanded + '">' + (expanded ? '收起描述' : '展开描述') + '</button>' +
+          '<div class="quest-desc" id="' + panelId + '"' + (expanded ? '' : ' hidden') + '>' + escapeHtml(q.desc) + '</div>';
+      }
+      if (q !== MEMORY_REMINDER) {
+        actions += '<button type="button" class="btn ghost" data-' + (isHidden ? 'show' : 'hide') + '-quest="' + escapeHtml(q.id) + '">' + (isHidden ? '显示任务' : '隐藏任务') + '</button>';
+        actions += '<button type="button" class="btn ghost danger" data-del-quest="' + escapeHtml(q.id) + '">' +
+          (q.id === MEMORY_REMINDER.id ? '重置任务' : '删除任务') + '</button>';
+      }
       if (q.status === 'accepted') {
         actions += '<div class="quest-current-progress">当前进展：' + (Number(q.progress) || 0) + '%</div>';
       }
@@ -5838,7 +5877,6 @@
         '<div class="quest-title quest-title-row"><span>' + escapeHtml(q.title) + ' <span class="quest-status">[' + statusLabel + ']</span>' +
         (completionCount > 0 ? ' <span class="quest-completion-count">[已完成 ' + completionCount + ' 次]</span>' : '') + '</span>' +
         '<span class="quest-reward quest-reward-inline' + rewardClass + '">' + reward + '</span></div>' +
-        (q.desc ? '<div class="quest-desc">' + escapeHtml(q.desc) + '</div>' : '') +
         '<div class="quest-actions">' + actions + '</div></li>';
   }
 

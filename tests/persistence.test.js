@@ -117,7 +117,7 @@ test('browser persistence and refresh recovery', { skip: !browserPath, timeout: 
         newTab: () => page(null, browserContextId),
         async key(key, modifiers = 0) {
           const windowsVirtualKeyCode = { Tab: 9, Escape: 27, ArrowDown: 40, ArrowUp: 38, Enter: 13 }[key];
-          await send('Input.dispatchKeyEvent', { type: 'keyDown', key, code: key, windowsVirtualKeyCode, modifiers });
+          await send('Input.dispatchKeyEvent', { type: 'keyDown', key, code: key, windowsVirtualKeyCode, modifiers, text: key === 'Enter' ? '\r' : undefined });
           await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key, windowsVirtualKeyCode, modifiers });
         },
         failWrites: (key = storageKey) => run(key => {
@@ -318,6 +318,136 @@ test('browser persistence and refresh recovery', { skip: !browserPath, timeout: 
       await p.reload();
       assert.equal((await p.state()).quests.side[0].progress, 44);
       assert.equal(await p.visible('taskSubmitModal'), false);
+      await p.close();
+    });
+
+    await t.test('one optional memory reminder uses the regular side quest lifecycle', async () => {
+      const p = await page(fixture({ quests: { side: [
+        { id: 'custom', title: '练字', status: 'open', rewardAttr: 3, rewardAchievement: 1 }
+      ] } }));
+      await p.click('[data-tab="quest"]');
+      const id = 'system-memory-reminder';
+      const accept = '#sideQuestList [data-accept="' + id + '"]';
+      const toggle = '[data-quest-description="' + id + '"]';
+      assert.equal(await p.run(selector => document.querySelectorAll(selector).length, accept), 1);
+      assert.equal(await p.run(selector => document.querySelector(selector).closest('li').querySelector('.quest-title span').firstChild.textContent.trim(), accept), '记忆');
+      assert.equal(await p.run(() => document.querySelector('#sideQuestList [data-quest-description="custom"]')), null);
+      assert.equal(await p.run(selector => document.querySelector(selector).getAttribute('aria-expanded'), toggle), 'false');
+      await p.click(toggle);
+      const article = await p.run(selector => document.getElementById(document.querySelector(selector).getAttribute('aria-controls')).innerText, toggle);
+      const paragraphs = article.split('\n\n');
+      const starts = ['在随时可以搜索和问 AI 的时代', '一、保命与应急常识', '个人与亲友底牌', '核心急救动作', '基础避险原则',
+        '二、思维骨架与高频工具', '心算与数量级直觉', '逻辑与认知偏差清单', '粗略的时空坐标系', '三、语言与审美底色',
+        '母语的“高精度词库”', '外语的核心高频词', '四、个人生活与人际底线', '数字安全主钥匙', '核心圈层的关键信息',
+        '自己的行为熔断机制', '记忆的本质'];
+      assert.equal(paragraphs.length, starts.length);
+      starts.forEach((prefix, index) => assert.ok(paragraphs[index].startsWith(prefix), prefix));
+      assert.ok(article.endsWith('或者能帮你更快索引外部世界的核心模块。'));
+      await p.reload();
+      assert.equal(await p.run(selector => document.querySelector(selector).getAttribute('aria-expanded'), toggle), 'true');
+      assert.deepEqual((await p.state()).quests.side.map(q => q.id), ['custom']);
+      await p.click(accept);
+      await p.reload();
+      const accepted = await p.state();
+      assert.deepEqual(accepted.quests.side.map(q => q.status), ['open', 'accepted']);
+      assert.equal(accepted.quests.side[1].desc, article);
+      assert.equal(accepted.achievements.length, 0);
+      assert.equal(accepted.points.attribute, 0);
+      assert.equal(await p.run(selector => document.querySelectorAll(selector).length, toggle), 1);
+
+      await p.click('[data-hide-quest="custom"]');
+      await p.click('[data-hide-quest="' + id + '"]');
+      assert.equal(await p.run(() => document.querySelector('#sideQuestList .empty').textContent), '所有支线任务都已隐藏。');
+      assert.equal(await p.run(selector => document.querySelector('#hiddenSideQuestList ' + selector).getAttribute('aria-expanded'), toggle), 'true');
+      await p.click('#hiddenSideQuestList [data-submit="' + id + '"]');
+      assert.equal(await p.run(() => document.querySelector('#taskSubmitBody .task-submit-description').textContent), article);
+      await p.click('#taskSubmitConfirm');
+      await p.reload();
+      const completed = await p.state();
+      assert.equal(completed.quests.side.find(q => q.id === id).completionCount, 1);
+      assert.equal(completed.achievements.filter(a => a.questId === id).length, 1);
+      assert.equal(completed.points.attribute, 1);
+      assert.deepEqual(completed.notes, accepted.notes);
+      assert.equal(await p.run(selector => document.querySelectorAll('#sideQuestList ' + selector).length, toggle), 0);
+
+      const reset = '#hiddenSideQuestList [data-del-quest="' + id + '"]';
+      assert.equal(await p.run(selector => document.querySelector(selector).textContent, reset), '重置任务');
+      await p.click(reset);
+      assert.match(await p.run(() => document.getElementById('confirmMessage').textContent), /重新领取/);
+      await p.click('#confirmAccept');
+      await p.reload();
+      const afterReset = await p.state();
+      assert.deepEqual(afterReset.quests.side.map(q => q.id), ['custom']);
+      assert.deepEqual(afterReset.points, completed.points);
+      assert.deepEqual(afterReset.achievements, completed.achievements);
+      assert.equal(await p.run(selector => document.querySelectorAll(selector).length, accept), 1);
+      assert.equal(await p.run(selector => document.querySelector(selector).getAttribute('aria-expanded'), toggle), 'false');
+      await p.close();
+    });
+
+    await t.test('side quest descriptions expand independently by keyboard and keep their state after refresh', async () => {
+      const p = await page(fixture({ quests: { side: [
+        { id: 'custom', title: '练字', desc: '第一行\n<临帖>', status: 'open', rewardAttr: 1, rewardAchievement: 1 }
+      ] } }));
+      await p.click('[data-tab="quest"]');
+      const toggle = '[data-quest-description="custom"]';
+      const read = () => p.run(selector => {
+        const button = document.querySelector(selector);
+        const body = document.getElementById(button.getAttribute('aria-controls'));
+        return [button.textContent, button.getAttribute('aria-expanded'), body.getClientRects().length > 0];
+      }, toggle);
+      const isBetweenButtons = () => p.run(selector => {
+        const button = document.querySelector(selector);
+        const body = document.getElementById(button.getAttribute('aria-controls')).getBoundingClientRect();
+        const remove = button.closest('.quest-item').querySelector('[data-del-quest]');
+        return button.getBoundingClientRect().bottom <= body.top && body.bottom <= remove.getBoundingClientRect().top;
+      }, toggle);
+      assert.deepEqual(await read(), ['展开描述', 'false', false]);
+      await p.run(selector => document.querySelector(selector).focus(), toggle);
+      await p.key('Enter');
+      assert.deepEqual(await read(), ['收起描述', 'true', true]);
+      assert.ok(await isBetweenButtons(), 'description appears below its toggle and above delete');
+      assert.deepEqual((await p.state()).ui.expandedQuestDescriptionIds, ['custom']);
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+      await p.reload();
+      assert.deepEqual(await read(), ['收起描述', 'true', true]);
+      assert.ok(await isBetweenButtons(), 'mobile layout keeps the same reading order');
+      assert.equal(await p.run(() => document.querySelector('[data-quest-description="system-memory-reminder"]').getAttribute('aria-expanded')), 'false');
+      await p.click(toggle);
+      await p.reload();
+      assert.deepEqual(await read(), ['展开描述', 'false', false]);
+      await p.close();
+    });
+
+    await t.test('existing memory quests and their achievements adopt the article by system ID', async () => {
+      const old = { id: 'system-memory-reminder', title: '一个人应该记忆的东西', desc: '旧版简介',
+        status: 'accepted', progress: 45, hidden: true, completionCount: 2, rewardAttr: 1, rewardAchievement: 1 };
+      const custom = { ...old, id: 'my-quest' };
+      const earned = { id: 'earned', questId: old.id, name: old.title, desc: old.desc, points: 1 };
+      const points = { attribute: 2, achievement: 2, contribution: 4 };
+      const p = await page(fixture({ quests: { side: [old, custom] }, achievements: [earned], points }));
+      const saved = await p.state();
+      const desc = saved.quests.side[0].desc;
+      assert.ok(desc.startsWith('在随时可以搜索和问 AI 的时代'));
+      assert.ok(desc.endsWith('或者能帮你更快索引外部世界的核心模块。'));
+      assert.deepEqual(saved.quests.side, [{ ...old, title: '记忆', desc }, custom]);
+      assert.deepEqual(saved.achievements, [{ ...earned, name: '记忆', desc }]);
+      assert.deepEqual(saved.points, points);
+      await p.close();
+    });
+
+    await t.test('narrow tab bar hides its scrollbar and can still reach the last tab', async () => {
+      const p = await page();
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 700, deviceScaleFactor: 1, mobile: true });
+      const nav = await p.run(() => {
+        const bar = document.getElementById('tabbar');
+        bar.scrollLeft = bar.scrollWidth;
+        return { overflow: getComputedStyle(bar).overflowX, scrollbar: getComputedStyle(bar).scrollbarWidth,
+          scrolled: bar.scrollLeft > 0, lastVisible: bar.querySelector('[data-tab="notice"]').getBoundingClientRect().right <= bar.getBoundingClientRect().right };
+      });
+      assert.deepEqual(nav, { overflow: 'auto', scrollbar: 'none', scrolled: true, lastVisible: true });
+      await p.click('[data-tab="notice"]');
+      assert.equal((await p.state()).ui.activeTab, 'notice');
       await p.close();
     });
 
