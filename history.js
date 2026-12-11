@@ -10,7 +10,7 @@
     var stamp = Date.parse(value + 'T00:00:00Z');
     return Number.isFinite(stamp) && new Date(stamp).toISOString().slice(0, 10) === value ? stamp / 60000 : NaN;
   }
-  function dateString(minutes) { return new Date(minutes * 60000).toISOString().slice(0, 10); }
+  function dateString(minutes) { return new Date(minutes * 60000).toISOString().split('T')[0]; }
   function completedDate(value) {
     var date = new Date(value);
     if (!Number.isFinite(date.getTime())) { return ''; }
@@ -27,15 +27,25 @@
   function period(anchor, mode) {
     var start = dateMinute(anchor);
     if (!Number.isFinite(start)) { throw new Error('请选择有效日期。'); }
+    if (mode === 'day') { return { start: start, end: start + DAY, previousStart: start - DAY }; }
     var date = new Date(start * 60000);
     if (mode === 'month') {
-      start = dateMinute(anchor.slice(0, 7) + '-01');
-      var end = Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1) / 60000;
-      var previous = Date.UTC(date.getUTCFullYear(), date.getUTCMonth() - 1, 1) / 60000;
+      var month = date.getUTCMonth();
+      start = date.setUTCDate(1) / 60000;
+      var previous = new Date(date).setUTCMonth(month - 1) / 60000;
+      var end = date.setUTCMonth(month + 1) / 60000;
       return { start: start, end: end, previousStart: previous };
     }
     start -= ((date.getUTCDay() + 6) % 7) * DAY;
     return { start: start, end: start + 7 * DAY, previousStart: start - 7 * DAY };
+  }
+  function periodDates(anchor, mode) {
+    var range = period(anchor, mode);
+    // 记录日期使用四位年份，边界周只包含可记录的日期。
+    var first = Math.max(range.start, dateMinute('0000-01-01'));
+    var last = Math.min(range.end - DAY, dateMinute('9999-12-31'));
+    return { startDate: dateString(first), endDate: dateString(last),
+      previousDate: dateString(range.previousStart), nextDate: dateString(range.end) };
   }
   function summarize(state, start, end, skill) {
     var days = [];
@@ -142,5 +152,5 @@
     (state.trashEntries || []).forEach(function (item) { if (item.entry.category) { names.add(item.entry.category); } });
     return Array.from(names).sort(function (a, b) { return a.localeCompare(b, 'zh-CN'); });
   }
-  return { trend: trend, search: search, skillNames: skillNames };
+  return { periodDates: periodDates, trend: trend, search: search, skillNames: skillNames };
 });

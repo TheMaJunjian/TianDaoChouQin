@@ -254,7 +254,45 @@
     if (!Object.values(NAMES).every(function (name) { return names.has(name); })) { throw new Error('备份清单缺少通用文档。'); }
     return value;
   }
-  function directoryAccess(directory, create) {
+  function findManifestHandle(directory, options = {}) {
+    var signal = options.signal;
+    if (signal) { signal.throwIfAborted(); }
+    if (typeof directory.entries !== 'function' || typeof setTimeout !== 'function') {
+      return directory.getFileHandle(MANIFEST, { create: false });
+    }
+    return new Promise(function (resolve, reject) {
+      var finished = false;
+      function finish(callback, value) {
+        if (finished) { return; }
+        finished = true;
+        clearTimeout(timer);
+        if (signal) { signal.removeEventListener('abort', cancelled); }
+        callback(value);
+      }
+      function cancelled() { finish(reject, signal.reason); }
+      // 按名称定位迟迟没有结果时，通过当前目录的条目取得同一文件。只看顶层。
+      var timer = setTimeout(async function () {
+        if (options.onStage) { options.onStage('list', directory); }
+        try {
+          for await (var [name, handle] of directory.entries()) {
+            if (finished) { return; }
+            if (name === MANIFEST) {
+              if (handle.kind === 'file') { finish(resolve, handle); }
+              else { finish(reject, new DOMException('备份清单不是文件。', 'TypeMismatchError')); }
+              return;
+            }
+          }
+          finish(reject, new DOMException('找不到备份清单。', 'NotFoundError'));
+        } catch (error) {
+          if (error.name === 'NotAllowedError' || error.name === 'SecurityError') { finish(reject, error); }
+        }
+      }, 1500);
+      if (signal) { signal.addEventListener('abort', cancelled, { once: true }); }
+      Promise.resolve().then(function () { return directory.getFileHandle(MANIFEST, { create: false }); })
+        .then(function (handle) { finish(resolve, handle); }, function (error) { finish(reject, error); });
+    });
+  }
+  function directoryAccess(directory, create, options) {
     var directories = new Map([['', Promise.resolve(directory)]]), files = new Map();
     function directoryAt(path) {
       if (!directories.has(path)) {
@@ -265,13 +303,14 @@
     }
     function fileAt(path) {
       safePath(path);
+      if (!create && path === MANIFEST) { return findManifestHandle(directory, options); }
       if (!files.has(path)) {
         var parts = path.split('/'), name = parts.pop();
         files.set(path, directoryAt(parts.join('/')).then(function (parent) { return parent.getFileHandle(name, { create: !!create }); }));
       }
       return files.get(path);
     }
-    async function collectFileHandles(descriptors) {
+    async function collectFileHandles(descriptors, signal) {
       var groups = new Map();
       descriptors.forEach(function (item) {
         var path = safePath(item.path), split = path.lastIndexOf('/');
@@ -282,37 +321,55 @@
       // 同一目录内的大批日期文档可一次枚举句柄，稀疏引用仍按清单路径直接读取。
       var groupsToList = Array.from(groups).filter(function (group) { return group[1].size >= 16; });
       await parallel(groupsToList, 8, async function (group) {
+        if (signal) { signal.throwIfAborted(); }
         var parent = group[0], names = group[1], remaining = names.size, budget = remaining * 2;
         try {
           var directory = await directoryAt(parent);
           for await (var [name, handle] of directory.entries()) {
+            if (signal) { signal.throwIfAborted(); }
             if (names.has(name) && handle.kind === 'file') {
               files.set(parent + '/' + name, Promise.resolve(handle));
               remaining--;
             }
             if (!remaining || --budget === 0) { break; }
           }
-        } catch (ignored) { /* 未取得的句柄由 fileAt 逐项读取，错误归到相应文档。 */ }
+        } catch (error) {
+          if (signal) { signal.throwIfAborted(); }
+          // 未取得的句柄由 fileAt 逐项读取，错误归到相应文档。
+        }
       });
     }
     return { fileAt: fileAt, collectFileHandles: collectFileHandles,
       readText: async function (path) { return (await (await fileAt(path)).getFile()).text(); } };
   }
-  async function readManifest(directory) {
+  async function readManifest(directory, options = {}) {
     var access = directoryAccess(directory, false);
-    var raw = await access.readText(MANIFEST);
+    function stage(name, size) {
+      if (options.signal) { options.signal.throwIfAborted(); }
+      if (options.onStage) { options.onStage(name, directory, size); }
+    }
+    stage('locate');
+    var handle = await findManifestHandle(directory, options);
+    stage('open');
+    var file = await handle.getFile();
+    stage('text', file.size);
+    var raw = await file.text();
+    stage('parse');
     return { raw: raw, manifest: parseManifest(raw), readText: access.readText, collectFileHandles: access.collectFileHandles,
       directory: directory, name: directory.name };
   }
-  async function probeManifest(directory) {
-    try { return await readManifest(directory); }
+  async function probeManifest(directory, options) {
+    try { return await readManifest(directory, options); }
     catch (error) { if (error.name === 'NotFoundError') { return null; } throw error; }
   }
-  async function inspectDirectory(directory, knownRoots, knownParents) {
-    var header = await probeManifest(directory);
+  async function inspectDirectory(directory, knownRoots, knownParents, signal, onStage) {
+    var header = await probeManifest(directory, { signal: signal, onStage: onStage });
+    if (signal) { signal.throwIfAborted(); }
     if (header) { return { kind: 'root', directory: directory, header: header }; }
+    if (onStage) { onStage('identify', directory); }
     // resolve 只比较真正的目录关系，不按目录名称猜测，也不会把同级目录当成内部目录。
     for (var root of knownRoots || []) {
+      if (signal) { signal.throwIfAborted(); }
       if (!root || !root.resolve) { continue; }
       try {
         var relative = await root.resolve(directory);
@@ -320,17 +377,19 @@
       } catch (ignored) { /* 失效的旧句柄不影响新目录识别。 */ }
     }
     for (var parent of knownParents || []) {
+      if (signal) { signal.throwIfAborted(); }
       if (!parent || !parent.resolve) { continue; }
       try {
         var path = await parent.resolve(directory);
         if (path && path.length > 1) {
           var ancestor = await parent.getDirectoryHandle(path[0]);
-          if (await probeManifest(ancestor)) { return { kind: 'inside', directory: ancestor }; }
+          if (await probeManifest(ancestor, { signal: signal })) { return { kind: 'inside', directory: ancestor }; }
         }
       } catch (ignored) { /* 只在已经授权的范围内寻找根目录。 */ }
     }
     var children = [], candidates = [], sampleFile;
     for await (var [name, child] of directory.entries()) {
+      if (signal) { signal.throwIfAborted(); }
       if (name === '版本清单.json' || name === '上一版本清单.json') { return { kind: 'internal' }; }
       if (child.kind === 'directory') { children.push(child); }
       else if (name === '属性.json' || /^\d{4}-\d{2}-\d{2}\.json$/.test(name)) { sampleFile = sampleFile || child; }
@@ -343,7 +402,9 @@
       } catch (ignored) { /* 普通目录中的同名文件不是识别依据。 */ }
     }
     var headers = await parallel(children, 8, async function (child) {
-      try { return await probeManifest(child); } catch (ignored) { return null; }
+      if (signal) { signal.throwIfAborted(); }
+      try { return await probeManifest(child, { signal: signal }); }
+      catch (error) { if (signal) { signal.throwIfAborted(); } return null; }
     });
     headers.forEach(function (item) { if (item) { candidates.push(item); } });
     if (!candidates.length && directory.name === '版本') { return { kind: 'internal' }; }
@@ -357,16 +418,30 @@
     if (validate) { validate(document); }
     return { path: descriptor.path, name: descriptor.name, type: descriptor.type, raw: text, document: document };
   }
-  async function matchLocalDocuments(descriptors, currentState, validate) {
+  async function matchLocalDocuments(descriptors, currentState, validate, options) {
     var matches = new Map();
     if (!currentState || !canHashDocuments() || !descriptors.some(hasDocumentHash)) { return matches; }
+    var cached = new Map((options.previousRecords || []).map(function (record) { return [record.name, record]; }));
+    var remaining = descriptors.filter(function (descriptor) {
+      var record = cached.get(descriptor.name);
+      if (!validate && record && !record.error && hasDocumentHash(descriptor) && record.path === descriptor.path &&
+          record.type === descriptor.type && record.verifiedSha256 === descriptor.sha256) {
+        matches.set(descriptor.name, record);
+        return false;
+      }
+      return true;
+    });
+    if (!remaining.length) { return matches; }
     var local;
     try { local = new Map(groupDocuments(currentState).map(function (doc) { return [documentPath(doc), doc]; })); }
     catch (ignored) { return matches; } // 本地数据无法拆分时仍按原方式读取目录。
-    await parallel(descriptors, READ_CONCURRENCY, async function (descriptor) {
+    var checked = matches.size;
+    if (options.onProgress) { options.onProgress('compare', checked, descriptors.length); }
+    await parallel(remaining, READ_CONCURRENCY, async function (descriptor) {
+      if (options.signal) { options.signal.throwIfAborted(); }
       var doc = local.get(descriptor.name);
-      if (!doc || doc.type !== descriptor.type || !hasDocumentHash(descriptor)) { return; }
       try {
+        if (!doc || doc.type !== descriptor.type || !hasDocumentHash(descriptor)) { return; }
         var text = JSON.stringify(doc, null, 2);
         var digest = await sha256Text(text);
         if (digest !== descriptor.sha256) { return; }
@@ -375,10 +450,11 @@
         record.verifiedSha256 = digest; // 对应 record.raw 的摘要；提交时仍须按路径核对磁盘原文。
         matches.set(descriptor.name, record);
       } catch (ignored) { /* 无法用本地文档预览时，检查实际文件。 */ }
+      finally { if (options.onProgress) { options.onProgress('compare', ++checked, descriptors.length); } }
     });
     return matches;
   }
-  async function readSource(readText, validate, header, collectFileHandles, currentState) {
+  async function readSource(readText, validate, header, collectFileHandles, currentState, options = {}) {
     var raw;
     try { raw = header ? header.raw : await readText(MANIFEST); }
     catch (error) {
@@ -386,11 +462,15 @@
       throw error;
     }
     var manifest = header ? header.manifest : parseManifest(raw);
-    var matches = await matchLocalDocuments(manifest.documents, currentState, validate);
+    var matches = await matchLocalDocuments(manifest.documents, currentState, validate, options);
+    if (options.signal) { options.signal.throwIfAborted(); }
+    var toRead = manifest.documents.length - matches.size, completed = 0;
+    if (toRead && options.onProgress) { options.onProgress('read', 0, toRead); }
     if (collectFileHandles) {
-      await collectFileHandles(manifest.documents.filter(function (descriptor) { return !matches.has(descriptor.name); }));
+      await collectFileHandles(manifest.documents.filter(function (descriptor) { return !matches.has(descriptor.name); }), options.signal);
     }
     var records = await parallel(manifest.documents, READ_CONCURRENCY, async function (descriptor) {
+      if (options.signal) { options.signal.throwIfAborted(); }
       if (matches.has(descriptor.name)) { return matches.get(descriptor.name); }
       try {
         var text = await readText(descriptor.path);
@@ -398,12 +478,13 @@
         if (currentState && hasDocumentHash(descriptor)) { record.verifiedSha256 = await sha256Text(text); }
         return record;
       } catch (error) { return { path: descriptor.path, name: descriptor.name, type: descriptor.type, error: error.message }; }
+      finally { if (options.onProgress) { options.onProgress('read', ++completed, toRead); } }
     });
     return { raw: raw, manifest: manifest, records: records, readText: readText, hashMatches: matches.size };
   }
-  async function readDirectory(directory, validate, header, currentState) {
+  async function readDirectory(directory, validate, header, currentState, options) {
     var access = header || directoryAccess(directory, false);
-    var result = await readSource(access.readText, validate, header, access.collectFileHandles, currentState);
+    var result = await readSource(access.readText, validate, header, access.collectFileHandles, currentState, options);
     result.directory = directory;
     result.name = directory.name;
     return result;
@@ -445,22 +526,31 @@
     }
     if (actual !== expected) { throw folderSnapshotChanged(message); }
   }
-  async function verifyDocuments(snapshot) {
+  async function verifyDocuments(snapshot, signal, onVerified) {
     // 重新按路径找文件，才能识别预览期间被同名文件或目录替换的句柄。
     var access = snapshot.directory ? directoryAccess(snapshot.directory, false) : snapshot;
-    if (access.collectFileHandles) { await access.collectFileHandles(snapshot.records); }
+    if (access.collectFileHandles) { await access.collectFileHandles(snapshot.records, signal); }
     await parallel(snapshot.records, READ_CONCURRENCY, async function (item) {
+      if (signal) { signal.throwIfAborted(); }
       await verifyText(access.readText, item.path, item.raw, '文件夹文档在检查后已发生变化：' + item.name);
+      if (onVerified) { onVerified(); }
     });
   }
-  async function verifyManifest(snapshot) {
-    var access = snapshot.directory ? directoryAccess(snapshot.directory, false) : snapshot;
+  async function verifyManifest(snapshot, options) {
+    var access = snapshot.directory ? directoryAccess(snapshot.directory, false, options) : snapshot;
     await verifyText(access.readText, MANIFEST, snapshot.raw, '文件夹在检查后已发生变化，请重新选择。');
   }
-  async function verifySnapshot(snapshot) {
+  async function verifySnapshot(snapshot, options = {}) {
     if (snapshot.records.some(function (item) { return item.error; })) { throw new Error('文件夹含缺失或无效文档，不能更新。'); }
-    await verifyDocuments(snapshot);
-    await verifyManifest(snapshot);
+    var done = 0, total = snapshot.records.length + 1;
+    function verified() {
+      if (options.signal) { options.signal.throwIfAborted(); }
+      if (options.onProgress) { options.onProgress('verify', ++done, total); }
+    }
+    if (options.onProgress) { options.onProgress('verify', 0, total); }
+    await verifyDocuments(snapshot, options.signal, verified);
+    await verifyManifest(snapshot, options);
+    verified();
   }
   async function uniqueDirectory(parent, name) {
     safePath(name);
@@ -491,7 +581,7 @@
       }) };
     var bundle = await packageHashedFiles(state, token, reviewed);
     return { changed: bundle.changed, reused: bundle.reused, unchanged: bundle.unchanged,
-      commit: function (isCurrent) { return commitDirectoryWrite(directory, token, reviewed, bundle, isCurrent); } };
+      commit: function (isCurrent, readOptions) { return commitDirectoryWrite(directory, token, reviewed, bundle, isCurrent, readOptions); } };
   }
   function relocateVersion(bundle, token, expected) {
     // 实际版本名可能重名，只改新正文的引用；沿用的旧版本路径和已审阅的正文保持原样。
@@ -504,10 +594,10 @@
     });
     return addManifests({ ...bundle, files: files, manifest: { ...bundle.manifest, documents: documents } }, token, expected);
   }
-  async function commitDirectoryWrite(directory, token, expected, bundle, isCurrent) {
+  async function commitDirectoryWrite(directory, token, expected, bundle, isCurrent, readOptions) {
     function checkSession() { checkWriteSession(isCurrent); }
     checkSession();
-    if (bundle.unchanged) { await verifySnapshot(expected); checkSession(); return bundle; }
+    if (bundle.unchanged) { await verifySnapshot(expected, readOptions); checkSession(); return bundle; }
     if (expected) { await verifyManifest(expected); }
     checkSession();
     var versions = await directory.getDirectoryHandle('版本', { create: true });
@@ -527,9 +617,9 @@
     checkSession();
     // 最后原子替换清单；此前产生的未完成版本不会被导入流程读取。
     try {
-      var manifest = await directory.getFileHandle(MANIFEST, { create: !expected });
+      var manifest = expected ? await findManifestHandle(directory) : await directory.getFileHandle(MANIFEST, { create: true });
       async function currentManifestHandle() {
-        var current = await directory.getFileHandle(MANIFEST);
+        var current = await findManifestHandle(directory);
         if (current !== manifest && (!manifest.isSameEntry || !await manifest.isSameEntry(current))) {
           throw folderSnapshotChanged('文件夹清单在检查后已被替换，请重新选择。');
         }

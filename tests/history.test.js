@@ -6,6 +6,20 @@ const backupStatus = require('../backup-status.js');
 const entry = (id, startDate, endDate, start, end, category = '阅读', activity = '阅读练习') =>
   ({ id, startDate, endDate, date: startDate, start, end, category, activity });
 
+test('note periods include both calendar endpoints and navigate across leap days and years', () => {
+  assert.deepEqual(history.periodDates('2024-02-29', 'day'), {
+    startDate: '2024-02-29', endDate: '2024-02-29', previousDate: '2024-02-28', nextDate: '2024-03-01'
+  });
+  assert.deepEqual(history.periodDates('2024-02-29', 'month'), {
+    startDate: '2024-02-01', endDate: '2024-02-29', previousDate: '2024-01-01', nextDate: '2024-03-01'
+  });
+  assert.deepEqual(history.periodDates('2025-01-05', 'week'), {
+    startDate: '2024-12-30', endDate: '2025-01-05', previousDate: '2024-12-23', nextDate: '2025-01-06'
+  });
+  assert.equal(history.periodDates('0000-01-01', 'week').startDate, '0000-01-01');
+  assert.equal(history.periodDates('9999-12-31', 'week').endDate, '9999-12-31');
+});
+
 test('weekly trends split cross-day logs and retain credits from deleted notes exactly once', () => {
   const credit = { id: 'removed-note', skillId: 'read', skillName: '旧名称', hours: 2, completedAt: '2026-11-03T12:00:00' };
   const state = { skills: [{ id: 'read', name: '阅读' }],

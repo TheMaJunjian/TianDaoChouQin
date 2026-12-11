@@ -144,8 +144,12 @@
         logScrollTop: 0,
         noticeScrollTop: 0,
         pageScrollTop: 0,
+        tabScrollLeft: 0,
+        reviewScrollLeft: 0,
+        regressionScrollTop: 0,
         activeTab: 'attr',
         noteFilter: 'pending',
+        notePeriod: 'all',
         noteScrollTops: { pending: 0, completed: 0, trash: 0 },
         noteCompleteSkillId: '',
         noteEditDraft: null,
@@ -155,6 +159,7 @@
         nameDraft: null,
         taskSubmitDraft: null,
         formDrafts: {},
+        attributeDrafts: {},
         review: { query: '', skill: 'all', kind: 'all', startDate: '', endDate: '', includeTrash: false, period: 'week', anchor: todayStr(), page: 0 },
         timelineZoom: { start: 0, end: DAY_MINUTES },
         timelineCursors: null,
@@ -165,6 +170,8 @@
     };
   }
 
+  var lastPrimaryRaw = null;
+  var needsPrimaryRestore = false;
   var state = loadState();
   var backupStatus = loadBackupStatus();
   var currentBackupFingerprint = TianDaoBackupStatus.fingerprint(state);
@@ -198,11 +205,15 @@
   var pendingFileUpdate = null;
   var pendingFolderImport = null;
   var pendingFolderUpdate = null;
+  var folderUpdateCheck = null;
+  var folderReadTimer = null;
+  var lastFolderPreview = null;
   var importMode = 'merge';
   var importReadVersion = 0;
   var pendingNoteId = null;
   var pendingNoteEdit = null;
   var logTrashOpen = false;
+  var detailView = null;
   var restoringUi = false;
 
   function syncCollapseState() {
@@ -268,8 +279,8 @@
     'taskSubmitModal', 'taskSubmitTitle', 'taskSubmitBody', 'taskProgress', 'taskProgressRuler', 'taskProgressFill', 'taskProgressCursor', 'taskProgressPreviousCursor', 'taskSubmitCancel', 'taskSubmitConfirm',
     'detailModal', 'detailTitle', 'detailBody', 'detailClose', 'detailFillBlank', 'detailAchievementToggle',
     'detailCopyBackup', 'detailDownloadBackup', 'detailUpdateBackup', 'detailPasteImport', 'detailUploadImport', 'detailChooseImport', 'detailTrashClear',
-    'backupFormat', 'backupLocationHint', 'updateFolder', 'folderPathControl', 'folderUpdateLocation', 'changeFolderPath',
-    'folderImportPathControl', 'folderImportLocation', 'changeImportFolderPath',
+    'backupFormat', 'backupLocationHint', 'updateFolder', 'folderPathControl', 'folderUpdateLocation', 'viewFolderPath', 'changeFolderPath',
+    'folderImportPathControl', 'folderImportLocation', 'viewImportFolderPath', 'changeImportFolderPath',
     'importFolderFiles', 'detailFolderBack', 'detailFolderAction',
     'focusLabel', 'focusPercent', 'focusFill', 'focusHint',
     'attrWeight', 'attrEdu', 'attrTalent', 'attrProperty', 'attrStatus',
@@ -277,7 +288,8 @@
     'skillForm', 'skillName', 'skillMode', 'skillLevelWrap', 'skillLevel',
     'skillHoursWrap', 'skillHours', 'skillList', 'hiddenSkillsBlock', 'hiddenSkillList', 'hiddenSkillToggle',
     'achList', 'hiddenAchievementsBlock', 'hiddenAchievementList', 'hiddenAchievementToggle',
-    'entryForm', 'entryActions', 'entrySubmit', 'noteSubmit', 'noteFilter', 'noteCountLabel', 'noteView', 'copyNotes', 'clearNotes', 'logTrash', 'logEntryTooltip', 'startDate', 'startTime', 'endDate', 'endTime', 'category', 'activity',
+    'entryForm', 'entryActions', 'entrySubmit', 'noteSubmit', 'noteFilter', 'notePeriod', 'notePeriodNav', 'prevNotePeriod', 'nextNotePeriod',
+    'noteRangeLabel', 'noteCountLabel', 'noteView', 'copyNotes', 'clearNotes', 'logTrash', 'logEntryTooltip', 'startDate', 'startTime', 'endDate', 'endTime', 'category', 'activity',
     'level', 'prevDay', 'nextDay', 'viewDate', 'timeline', 'timelineRuler', 'timelineNoteMarkers', 'timelineStartCursor', 'timelineEndCursor', 'timelineAxis', 'coverageFill',
     'coverageHint', 'logDateLabel', 'logView', 'copyLog', 'exportData',
     'importBtn', 'importFile', 'resetAll', 'clearDay', 'catList',
@@ -548,11 +560,17 @@
   function loadState() {
     try {
       var raw = window.localStorage.getItem(STORAGE_KEY);
+      lastPrimaryRaw = raw;
       if (raw) {
         var parsed = JSON.parse(raw);
         if (!isImportableState(parsed)) { throw new Error('invalid primary state'); }
         var primaryState = mergeDefaults(parsed);
         if (!preservesImportedArrays(parsed, primaryState)) { throw new Error('invalid primary state'); }
+        // 旧记录缺少标识时只迁移一次，确保下次仍能定位同一条记录及其草稿。
+        function missingId(item) { return typeof item.id !== 'string' || !item.id; }
+        needsPrimaryRestore = [parsed.entries, parsed.notes, parsed.skills, parsed.achievements, parsed.quests.side]
+          .some(function (list) { return list && list.some(missingId); }) ||
+          (parsed.trashEntries || []).some(function (item) { return missingId(item.entry); });
         return applySavedUi(primaryState);
       }
     } catch (e) { /* fall through to legacy / default */ }
@@ -564,6 +582,7 @@
         if (!isImportableState(backupState)) { throw new Error('invalid backup state'); }
         var normalizedBackup = mergeDefaults(backupState);
         if (!preservesImportedArrays(backupState, normalizedBackup)) { throw new Error('invalid backup state'); }
+        needsPrimaryRestore = true;
         return applySavedUi(normalizedBackup);
       }
     } catch (e) { /* fall through to legacy / default */ }
@@ -726,8 +745,7 @@
       merged.notifications = Array.isArray(parsed.notifications) ? parsed.notifications.filter(function (item) {
         return item && typeof item === 'object' && typeof item.text === 'string' && Number.isFinite(Number(item.ts));
       }).map(function (item) {
-        var isReward = /奖励|获得|升级完成|等级已提升|成就点/.test(String(item.text || ''));
-        var level = isReward ? 'REWARD' : notificationLevel(item.level || inferNotificationLevel(item.text));
+        var level = notificationLevel(item.level || inferNotificationLevel(item.text));
         return Object.assign({}, item, { level: level });
       }) : [];
     });
@@ -739,6 +757,10 @@
     });
     safe(function () {
       var parsedUi = parsed.ui && typeof parsed.ui === 'object' ? parsed.ui : {};
+      ['weight', 'education', 'talent', 'property', 'status'].forEach(function (key) {
+        var draft = parsedUi.attributeDrafts && parsedUi.attributeDrafts[key];
+        if (typeof draft === 'string') { merged.ui.attributeDrafts[key] = draft; }
+      });
       ['skillListCollapsed', 'hiddenSkillListCollapsed', 'hiddenAchievementListCollapsed',
         'hiddenSideQuestListCollapsed', 'achievementListCollapsed'].forEach(function (key) {
         merged.ui[key] = parsedUi[key] === true;
@@ -748,18 +770,18 @@
           return typeof id === 'string' && id.length > 0;
         })));
       }
-      var logScrollTop = Number(parsedUi.logScrollTop);
-      merged.ui.logScrollTop = Number.isFinite(logScrollTop) ? Math.max(0, logScrollTop) : base.ui.logScrollTop;
-      var noticeScrollTop = Number(parsedUi.noticeScrollTop);
-      merged.ui.noticeScrollTop = Number.isFinite(noticeScrollTop) ? Math.max(0, noticeScrollTop) : base.ui.noticeScrollTop;
-      var pageScrollTop = Number(parsedUi.pageScrollTop);
-      merged.ui.pageScrollTop = Number.isFinite(pageScrollTop) ? Math.max(0, pageScrollTop) : base.ui.pageScrollTop;
-      merged.ui.activeTab = ['attr', 'entry', 'timeline', 'review', 'quest', 'notice'].indexOf(parsedUi.activeTab) >= 0
+      ['logScrollTop', 'noticeScrollTop', 'pageScrollTop', 'tabScrollLeft', 'reviewScrollLeft', 'regressionScrollTop'].forEach(function (key) {
+        var offset = Number(parsedUi[key]);
+        merged.ui[key] = Number.isFinite(offset) ? Math.max(0, offset) : 0;
+      });
+      merged.ui.activeTab = ['attr', 'entry', 'timeline', 'review', 'quest', 'notice', 'debug'].indexOf(parsedUi.activeTab) >= 0
         ? parsedUi.activeTab : base.ui.activeTab;
       merged.ui.noteFilter = ['pending', 'completed', 'trash'].indexOf(parsedUi.noteFilter) >= 0 ? parsedUi.noteFilter : 'pending';
-      ['pending', 'completed', 'trash'].forEach(function (filter) {
-        var top = Number(parsedUi.noteScrollTops && parsedUi.noteScrollTops[filter]);
-        merged.ui.noteScrollTops[filter] = Number.isFinite(top) ? Math.max(0, top) : 0;
+      merged.ui.notePeriod = ['day', 'week', 'month'].includes(parsedUi.notePeriod) ? parsedUi.notePeriod : 'all';
+      Object.keys(parsedUi.noteScrollTops || {}).forEach(function (key) {
+        if (!/^(pending|completed|trash)(:(day|week|month):\d{4}-\d{2}-\d{2})?$/.test(key)) { return; }
+        var top = Number(parsedUi.noteScrollTops[key]);
+        if (Number.isFinite(top) && top > 0) { merged.ui.noteScrollTops[key] = top; }
       });
       merged.ui.noteCompleteSkillId = typeof parsedUi.noteCompleteSkillId === 'string' ? parsedUi.noteCompleteSkillId : '';
       merged.ui.regressionSkillId = typeof parsedUi.regressionSkillId === 'string' ? parsedUi.regressionSkillId : '';
@@ -801,7 +823,7 @@
       var review = parsedUi.review || {};
       ['query', 'skill'].forEach(function (key) { if (typeof review[key] === 'string') { merged.ui.review[key] = review[key]; } });
       ['startDate', 'endDate', 'anchor'].forEach(function (key) {
-        if (isValidDateString(review[key])) { merged.ui.review[key] = review[key]; }
+        if (review[key] === '' || isValidDateString(review[key])) { merged.ui.review[key] = review[key]; }
       });
       merged.ui.review.kind = ['all', 'entry', 'note', 'regression'].includes(review.kind) ? review.kind : 'all';
       merged.ui.review.period = review.period === 'month' ? 'month' : 'week';
@@ -958,7 +980,7 @@
     try {
       if (!forceReplace) {
         var latestRaw = window.localStorage.getItem(STORAGE_KEY);
-        if (latestRaw && latestRaw !== JSON.stringify(persistedSnapshot)) {
+        if (latestRaw && latestRaw !== lastPrimaryRaw) {
           try {
             state = mergeConcurrentState(JSON.parse(latestRaw));
           } catch (e) {
@@ -970,6 +992,8 @@
       state.dataRevision = uid();
       serialized = JSON.stringify(state);
       window.localStorage.setItem(STORAGE_KEY, serialized);
+      lastPrimaryRaw = serialized;
+      needsPrimaryRestore = false;
       persistedSnapshot = cloneState(state);
       storageErrorShown = false;
     } catch (e) {
@@ -1030,7 +1054,9 @@
     }
     if (event.key !== STORAGE_KEY) { return; }
     try {
+      if (event.newValue === lastPrimaryRaw || event.newValue !== window.localStorage.getItem(STORAGE_KEY)) { return; }
       if (!event.newValue) {
+        lastPrimaryRaw = null;
         state = mergeConcurrentState(defaultState());
         currentBackupFingerprint = TianDaoBackupStatus.fingerprint(state);
         persistedSnapshot = cloneState(state);
@@ -1039,6 +1065,7 @@
         return;
       }
       var incoming = mergeConcurrentState(JSON.parse(event.newValue));
+      lastPrimaryRaw = event.newValue;
       if (JSON.stringify(incoming) === JSON.stringify(state)) { return; }
       state = incoming;
       currentBackupFingerprint = TianDaoBackupStatus.fingerprint(state);
@@ -1051,25 +1078,39 @@
     }
   });
 
+  var scrollAreas = [
+    [el.tabbar, 'tabScrollLeft', 'scrollLeft'], [el.reviewChart.parentElement, 'reviewScrollLeft', 'scrollLeft'],
+    [el.logView, 'logScrollTop', 'scrollTop'], [el.noticeView, 'noticeScrollTop', 'scrollTop'],
+    [el.regressionView, 'regressionScrollTop', 'scrollTop']
+  ];
+  function rememberScrollArea(area) {
+    if (area[0].clientHeight) { state.ui[area[1]] = Math.max(0, area[0][area[2]]); }
+  }
+  function restoreScrollAreas() {
+    scrollAreas.forEach(function (area) { if (area[0].clientHeight) { area[0][area[2]] = state.ui[area[1]]; } });
+  }
   function flushState() {
+    rememberDetailScroll();
+    try { if (window.localStorage.getItem(STORAGE_KEY) !== lastPrimaryRaw) { return; } }
+    catch (error) { /* persistUi 会报告无法保存的草稿。 */ }
     state.ui.pageScrollTop = Math.max(0, window.scrollY || window.pageYOffset || 0);
-    captureEntryDraft();
-    captureFormDrafts();
-    captureDialogDrafts();
-    persistUi();
+    scrollAreas.forEach(rememberScrollArea);
+    rememberNoteScroll();
+    if (!statesEqual(state.ui, persistedSnapshot.ui) || uiErrorShown) { persistUi(); }
     renderTamperSignature();
   }
   window.addEventListener('pagehide', flushState);
   window.addEventListener('beforeunload', flushState);
-  var pageScrollSaveTimer = null;
-
+  function scheduleScrollSave() {
+    if (saveTimer) { window.clearTimeout(saveTimer); }
+    saveTimer = window.setTimeout(function () { saveTimer = null; persistUi(); }, 150);
+  }
+  scrollAreas.forEach(function (area) {
+    area[0].addEventListener('scroll', function () { rememberScrollArea(area); scheduleScrollSave(); }, { passive: true });
+  });
   window.addEventListener('scroll', function () {
     state.ui.pageScrollTop = Math.max(0, window.scrollY || window.pageYOffset || 0);
-    if (pageScrollSaveTimer) { window.clearTimeout(pageScrollSaveTimer); }
-    pageScrollSaveTimer = window.setTimeout(function () {
-      pageScrollSaveTimer = null;
-      persistUi();
-    }, 150);
+    scheduleScrollSave();
   }, { passive: true });
 
   /* 点击与视口变化触发原生定位，350 毫秒后补滚；记录按钮仍被遮挡时立即校正差额。 */
@@ -1330,10 +1371,9 @@
 
   function cancelDeferredSavesBeforeBackground() {
     cancelNativeFocusDelayedScroll();
-    [pageScrollSaveTimer, saveTimer, sigTimer].forEach(function (timer) {
+    [saveTimer, sigTimer].forEach(function (timer) {
       if (timer !== null) { window.clearTimeout(timer); }
     });
-    pageScrollSaveTimer = null;
     saveTimer = null;
     sigTimer = null;
   }
@@ -1343,11 +1383,6 @@
       cancelPolishFloatUpdate();
       cancelDeferredSavesBeforeBackground();
       flushState();
-      if (sigTimer !== null) {
-        window.clearTimeout(sigTimer);
-        sigTimer = null;
-      }
-      renderTamperSignature();
     }
   });
   window.addEventListener('pagehide', function () {
@@ -1633,11 +1668,6 @@
     state.ui.formDrafts[key] = draft;
   }
 
-  function captureFormDrafts() {
-    Object.keys(FORM_DRAFT_FIELDS).forEach(captureFormDraft);
-    captureRegressionDraft();
-  }
-
   function captureDialogDrafts() {
     if (!el.nameModal.classList.contains('hidden')) { state.ui.nameDraft = el.nameInput.value; }
     if (pendingNoteEdit) {
@@ -1830,12 +1860,14 @@
     toastQueue.push({ text: text, level: level });
     if (opts.transient) { showNextToast(); return; }
 
-    state.notifications.push({ id: uid(), text: text, level: level, ts: Date.now(), count: 1 });
+    var previousNotices = state.notifications, previousSeen = state.noticeSeenCount;
+    state.notifications = previousNotices.concat([{ id: uid(), text: text, level: level, ts: Date.now(), count: 1 }]);
     if (state.notifications.length > 300) {
       state.notifications.shift();
       state.noticeSeenCount = Math.max(0, state.noticeSeenCount - 1);
     }
-    persist();
+    if (state.ui.activeTab === 'notice') { state.noticeSeenCount = state.notifications.length; }
+    if (!persist()) { state.notifications = previousNotices; state.noticeSeenCount = previousSeen; }
     renderNotifications();
     showNextToast();
   }
@@ -1969,23 +2001,25 @@
     setActiveTab(btn.getAttribute('data-tab'));
   });
 
-  function setActiveTab(tab) {
+  function setActiveTab(tab, restoring) {
     var debugStart = debugStepStart();
     if (['attr', 'entry', 'timeline', 'review', 'quest', 'notice'].indexOf(tab) < 0 &&
       !(tab === 'debug' && debugEnabled)) { tab = 'attr'; }
+    if (!restoring) {
+      scrollAreas.forEach(rememberScrollArea);
+      rememberNoteScroll();
+    }
     state.ui.activeTab = tab;
     applyActiveTabView(tab);
     if (tab === 'timeline') {
-      el.logView.scrollTop = state.ui.logScrollTop;
-      el.noteView.scrollTop = state.ui.noteScrollTops[state.ui.noteFilter];
+      el.noteView.scrollTop = state.ui.noteScrollTops[currentNoteScope().scrollKey] || 0;
     }
-    if (tab === 'notice') { el.noticeView.scrollTop = state.ui.noticeScrollTop; }
     updatePolishFloat();
     if (tab === 'quest') { onOpenQuestTab(); }
     if (tab === 'review') { renderReview(); }
-    if (tab === 'notice') {
-      state.noticeSeenCount = state.notifications.length;
-      persist();
+    restoreScrollAreas();
+    if (!restoring && tab === 'notice' && state.noticeSeenCount !== state.notifications.length) {
+      commitChange(function () { state.noticeSeenCount = state.notifications.length; });
       updateNoticeBadge();
     }
     persistUi();
@@ -2076,8 +2110,7 @@
 
   /* ---------- 主修方向：从已有技能中选择，进度即该技能的进度 ---------- */
   el.focusCategory.addEventListener('change', function () {
-    state.focus = el.focusCategory.value;
-    persist();
+    if (!commitChange(function () { state.focus = el.focusCategory.value; })) { refreshAll(); return; }
     if (state.focus) {
       toast('主修方向已锁定为技能【' + state.focus + '】，可视化进度将跟随该技能同步。', { level: 'TRAIN' });
     }
@@ -2142,30 +2175,26 @@
   }
 
   function bindAttrField(inputEl, field, label) {
-    // input：每输入一个字符都立刻刷新完整度；change：完成输入后才给出提示，避免刷屏。
-    inputEl.addEventListener('input', function () {
-      var inputValue = inputEl.value.trim();
-      state.host[field] = field === 'weight' ? normalizeWeight(inputValue) : inputValue;
-      persist();
-      renderPolish();
-    });
-    inputEl.addEventListener('change', function () {
-      var value = inputEl.value.trim();
-      if (field === 'weight') {
-        var normalizedWeight = normalizeWeight(value);
-        if (value !== normalizedWeight) {
-          inputEl.value = normalizedWeight;
-          value = normalizedWeight;
-          toast('体重需为不小于 0 的数字，已自动调整。', { level: 'WARN' });
-        }
+    function save(finished) {
+      var raw = inputEl.value;
+      var value = field === 'weight' ? normalizeWeight(raw.trim()) : raw.trim();
+      if (!finished && raw !== value) { state.ui.attributeDrafts[field] = raw; }
+      else { delete state.ui.attributeDrafts[field]; }
+      if (state.host[field] === value) { persistUi(); }
+      else if (!commitChange(function () { state.host[field] = value; }, '属性暂未保存，输入已保留。')) {
+        state.ui.attributeDrafts[field] = raw;
+        persistUi();
+        return;
       }
-      state.host[field] = value;
-      persist();
-      if (value) {
-        toast('宿主' + label + '已更新为：【' + value + '】。', { level: 'TRAIN' });
+      if (finished) {
+        inputEl.value = value;
+        if (field === 'weight' && raw.trim() !== value) { toast('体重需为不小于 0 的数字，已自动调整。', { level: 'WARN' }); }
+        if (value) { toast('宿主' + label + '已更新为：【' + value + '】。', { level: 'TRAIN' }); }
       }
       renderPolish();
-    });
+    }
+    inputEl.addEventListener('input', function () { save(false); });
+    inputEl.addEventListener('change', function () { save(true); });
   }
   bindAttrField(el.attrWeight, 'weight', '体重');
   bindAttrField(el.attrEdu, 'education', '修为');
@@ -2290,6 +2319,8 @@
       if (!Number.isFinite(hoursValue) || hoursValue < 0 || hoursValue > MAX_MANUAL_SKILL_HOURS) {
         if (hoursValue > MAX_MANUAL_SKILL_HOURS) {
           el.skillHours.value = '0';
+          captureFormDraft('skill');
+          persistUi();
         }
         toast('宿主技能超过当前系统等级限制，该技能等级尚未解锁', { level: 'WARN' });
         el.skillHours.focus();
@@ -2337,13 +2368,7 @@
 
     var hideId = target.getAttribute('data-hide-skill');
     if (hideId) {
-      var hiddenIndex = state.hiddenSkills.indexOf(hideId);
-      if (hiddenIndex >= 0) {
-        state.hiddenSkills.splice(hiddenIndex, 1);
-      } else {
-        state.hiddenSkills.push(hideId);
-      }
-      persist();
+      if (state.hiddenSkills.includes(hideId) || !commitChange(function () { state.hiddenSkills.push(hideId); })) { return; }
       refreshAll();
       return;
     }
@@ -2368,8 +2393,7 @@
     var target = event.target;
     var showId = target.getAttribute && target.getAttribute('data-show-skill');
     if (!showId) { return; }
-    state.hiddenSkills = state.hiddenSkills.filter(function (hiddenId) { return hiddenId !== showId; });
-    persist();
+    if (!commitChange(function () { state.hiddenSkills = state.hiddenSkills.filter(function (hiddenId) { return hiddenId !== showId; }); })) { return; }
     refreshAll();
   });
 
@@ -2391,17 +2415,18 @@
     persistCollapseState();
   });
 
-  el.attrSkillSummary.addEventListener('click', function () {
+  function showSkillSummary() {
     var skills = visibleSkills();
     openDetailModal('技能列表', skills.length
       ? skills.map(function (s2) {
         return '<div class="detail-row"><span>' + escapeHtml(s2.name) + '</span><b>' +
           escapeHtml(levelForHours(effectiveHours(s2)).label) + '</b></div>';
       }).join('')
-      : '<p class="hint">暂无可见技能。</p>');
-  });
+      : '<p class="hint">暂无可见技能。</p>', { kind: 'skills' });
+  }
+  el.attrSkillSummary.addEventListener('click', showSkillSummary);
 
-  el.attrAchSummary.addEventListener('click', function () {
+  function showAchievementSummary() {
     var achievements = visibleAchievements();
     openDetailModal('成就列表', achievements.length
       ? achievements.map(function (a2) {
@@ -2409,8 +2434,9 @@
           (a2.desc ? '<small>' + escapeHtml(a2.desc) + '</small>' : '') +
           '</span><b>+' + a2.points + '</b></div>';
       }).join('')
-      : '<p class="hint">暂无成就。</p>');
-  });
+      : '<p class="hint">暂无成就。</p>', { kind: 'achievements' });
+  }
+  el.attrAchSummary.addEventListener('click', showAchievementSummary);
 
   el.achList.addEventListener('click', function (event) {
     var target = event.target.closest('.ach-item[data-achievement-detail]');
@@ -2451,13 +2477,70 @@
     openDetailModal('成就详情',
       '<div class="detail-row"><span>任务名称</span><b>' + escapeHtml(achievement.name) + '</b></div>' +
       '<div class="detail-row detail-row-description"><span>任务描述</span><b>' + escapeHtml(achievement.desc || '暂无描述。') + '</b></div>' +
-      '<div class="detail-row"><span>成就点</span><b>+' + achievement.points + '</b></div>');
+      '<div class="detail-row"><span>成就点</span><b>+' + achievement.points + '</b></div>', { kind: 'achievement', id: achievementId });
     el.detailAchievementToggle.textContent = isHidden ? '显示' : '隐藏';
     el.detailAchievementToggle.setAttribute('data-achievement-' + (isHidden ? 'show' : 'hide'), achievementId);
     el.detailAchievementToggle.classList.remove('hidden');
   }
 
-  function openDetailModal(title, body) {
+  function readTabValue(key) {
+    try { return window.sessionStorage.getItem(STORAGE_KEY + '.' + key); }
+    catch (error) { return null; }
+  }
+
+  function writeTabValue(key, value) {
+    try {
+      if (value === null) { window.sessionStorage.removeItem(STORAGE_KEY + '.' + key); }
+      else { window.sessionStorage.setItem(STORAGE_KEY + '.' + key, value); }
+      return true;
+    } catch (error) { return false; }
+  }
+
+  // 只保存可由当前数据重建的详情和手动输入的草稿，文件句柄及待确认动作不进入此记录。
+  function saveDetailView(view) {
+    detailView = view || null;
+    if (!writeTabValue('detail', view ? JSON.stringify(view) : null) && view && view.kind === 'import') {
+      writeTabValue('detail', null);
+      toast('当前标签无法保存导入草稿，请保留原文。', { level: 'WARN', transient: true });
+    }
+  }
+
+  function restoreDetailView() {
+    var view;
+    try { view = JSON.parse(readTabValue('detail')); } catch (error) { return; }
+    if (!view) { return; }
+    if (view.tab === state.ui.activeTab && (!view.date || view.date === state.viewDate) && !dialogs.activeMask()) {
+      if (view.kind === 'skills') { showSkillSummary(); }
+      if (view.kind === 'achievements') { showAchievementSummary(); }
+      if (view.kind === 'achievement') { openAchievementDetail(view.id); }
+      if (view.kind === 'trash') { renderLogTrashModal(); }
+      if (view.kind === 'notes') { showTimelineNotes(view.second); }
+      if (view.kind === 'entry') {
+        var entry = state.entries.find(function (item) { return item.id === view.id; });
+        if (entry) { showTimelineEntry(entry); }
+      }
+      if (view.kind === 'blank') {
+        var blank = renderedTimelineBlanks.find(function (item) { return item.start === view.start && item.end === view.end; });
+        if (blank) { showTimelineBlank(blank); }
+      }
+      if (view.kind === 'import' && el.backupFormat.value === 'file') { showImportModal(view); }
+    }
+    if (detailView) { el.detailBody.scrollTop = Math.max(0, Number(view.scrollTop) || 0); }
+    else { saveDetailView(null); }
+  }
+
+  function rememberDetailScroll() {
+    if (detailView && detailView.kind !== 'import' && detailView.scrollTop !== el.detailBody.scrollTop) {
+      detailView.scrollTop = el.detailBody.scrollTop;
+      saveDetailView(detailView);
+    }
+  }
+  el.detailBody.addEventListener('scroll', rememberDetailScroll, { passive: true });
+
+  function openDetailModal(title, body, view) {
+    var scrollTop = logTrashOpen && view && view.kind === 'trash' ? el.detailBody.scrollTop : 0;
+    if (view) { view.tab = state.ui.activeTab; }
+    saveDetailView(view);
     logTrashOpen = false;
     el.detailTitle.textContent = title;
     el.detailBody.innerHTML = body;
@@ -2478,12 +2561,18 @@
     el.detailAchievementToggle.removeAttribute('data-achievement-hide');
     el.detailAchievementToggle.removeAttribute('data-achievement-show');
     dialogs.open(el.detailModal, closeDetailModal, el.detailClose);
-    el.detailClose.focus();
+    el.detailClose.focus({ preventScroll: true });
+    el.detailBody.scrollTop = scrollTop;
   }
 
   function closeDetailModal() {
     logTrashOpen = false;
+    saveDetailView(null);
     backupSession++;
+    if (folderUpdateCheck) {
+      folderUpdateCheck.abort();
+      finishFolderOperation(folderUpdateCheck);
+    }
     pendingImport = null;
     pendingFileUpdate = null;
     pendingFolderImport = null;
@@ -2510,15 +2599,10 @@
     var showId = target.getAttribute && target.getAttribute('data-achievement-show');
     var achievementId = hideId || showId;
     if (!achievementId) { return; }
-    if (hideId && state.hiddenAchievements.indexOf(achievementId) < 0) {
-      state.hiddenAchievements.push(achievementId);
-    }
-    if (showId) {
-      state.hiddenAchievements = state.hiddenAchievements.filter(function (hiddenId) {
-        return hiddenId !== achievementId;
-      });
-    }
-    persist();
+    if (!commitChange(function () {
+      if (hideId && !state.hiddenAchievements.includes(achievementId)) { state.hiddenAchievements.push(achievementId); }
+      if (showId) { state.hiddenAchievements = state.hiddenAchievements.filter(function (id) { return id !== achievementId; }); }
+    })) { return; }
     closeDetailModal();
     refreshAll();
   });
@@ -3048,11 +3132,13 @@
     toast('退步已记录，技能【' + skill.name + '】计入 ' + regression.hours + ' 小时。', { level: 'WARN' });
   });
 
-  el.noteFilter.addEventListener('change', function () {
-    if (el.noteView.clientHeight) { state.ui.noteScrollTops[state.ui.noteFilter] = el.noteView.scrollTop; }
-    state.ui.noteFilter = el.noteFilter.value;
-    persistUi();
-    renderNotes();
+  [el.noteFilter, el.notePeriod].forEach(function (select) {
+    select.addEventListener('change', function () {
+      rememberNoteScroll();
+      state.ui[select.id] = select.value;
+      persistUi();
+      renderNotes();
+    });
   });
 
   el.noteSubmit.addEventListener('click', function () {
@@ -3131,7 +3217,13 @@
   el.prevDay.addEventListener('click', function () { setViewDate(shiftDate(state.viewDate, -1)); });
   el.nextDay.addEventListener('click', function () { setViewDate(shiftDate(state.viewDate, 1)); });
   el.viewDate.addEventListener('change', function () {
-    if (el.viewDate.value) { setViewDate(el.viewDate.value); }
+    setViewDate(el.viewDate.value);
+  });
+  [el.prevNotePeriod, el.nextNotePeriod].forEach(function (button) {
+    button.addEventListener('click', function () {
+      var range = currentNoteScope().range;
+      if (range) { setViewDate(button === el.prevNotePeriod ? range.previousDate : range.nextDate); }
+    });
   });
 
   function sameLogRecord(left, right) {
@@ -3171,6 +3263,8 @@
   }
 
   function setViewDate(dateStr) {
+    if (!isValidDateString(dateStr)) { el.viewDate.value = state.viewDate; return; }
+    rememberNoteScroll();
     state.viewDate = dateStr;
     timelineZoom = { start: 0, end: DAY_MINUTES, anchor: null };
     timelineCursors = normalizeTimelineCursors(null);
@@ -3183,7 +3277,7 @@
 
   /* ---------- 日志操作 ---------- */
   el.copyNotes.addEventListener('click', function () {
-    var notes = filteredNotes();
+    var notes = filteredNotes(currentNoteScope());
     if (!notes.length) {
       toast('暂无备注可复制。', { level: 'WARN' });
       return;
@@ -3195,7 +3289,7 @@
     }).join('\n');
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(function () {
-        toast('当前分类的全部备注已复制到剪贴板。');
+        toast('已复制当前显示的 ' + notes.length + ' 条备注。');
       }, function () {
         toast('无法访问剪贴板，请宿主手动选择备注内容复制。', { level: 'WARN' });
       });
@@ -3205,25 +3299,32 @@
   });
 
   el.clearNotes.addEventListener('click', function () {
-    var notes = filteredNotes();
+    var scope = currentNoteScope();
+    var notes = filteredNotes(scope);
     if (!notes.length) {
       toast('暂无备注可清空。', { level: 'WARN' });
       return;
     }
-    var trash = state.ui.noteFilter === 'trash';
-    var ids = notes.map(function (note) { return note.id; });
-    var message = trash ? '确认彻底删除回收站中的 ' + ids.length + ' 条备注？此操作无法恢复，已计入的技能小时会保留。' :
-      '确认将当前分类的全部 ' + ids.length + ' 条备注移入回收站？';
+    var trash = scope.filter === 'trash';
+    var ids = new Set(notes.map(function (note) { return note.id; }));
+    var message = scope.label + ' · ' + scope.dateLabel + '\n\n' + (trash ?
+      '确认彻底删除显示的 ' + notes.length + ' 条备注？此操作无法恢复，已计入的技能小时会保留。' :
+      '确认将显示的 ' + notes.length + ' 条备注移入回收站？');
     openConfirmModal(message, function () {
+      syncBackupState();
+      var targets = filteredNotes(scope).filter(function (note) { return ids.has(note.id); });
+      if (targets.length !== notes.length) { refreshAll(); toast('备注列表已更新，请核对后重试。', { level: 'WARN' }); return; }
       if (!commitChange(function () {
-        if (trash) { state.notes = state.notes.filter(function (note) { return ids.indexOf(note.id) < 0; }); }
-        else {
+        if (trash) {
+          var removed = new Set(targets);
+          state.notes = state.notes.filter(function (note) { return !removed.has(note); });
+        } else {
           var deletedAt = new Date().toISOString();
-          state.notes.forEach(function (note) { if (ids.indexOf(note.id) >= 0) { note.deletedAt = deletedAt; } });
+          targets.forEach(function (note) { note.deletedAt = deletedAt; });
         }
       })) { return; }
       refreshAll();
-      toast(trash ? '备注回收站已清空。' : '备注已移入回收站。');
+      toast(trash ? '已彻底删除 ' + targets.length + ' 条备注。' : '已将 ' + targets.length + ' 条备注移入回收站。');
     }, trash ? '彻底删除' : '移入回收站');
   });
 
@@ -3296,7 +3397,7 @@
         ' · ' + escapeHtml(formatCreatedAt(item.deletedAt)) + '</div><div class="trash-entry-actions">' +
         '<button type="button" class="btn ghost" data-log-copy="' + escapeHtml(item.id) + '">复制</button>' +
         '<button type="button" class="btn ghost danger" data-log-purge="' + escapeHtml(item.id) + '">彻底删除</button></div></section>';
-    }).join('') : '<p class="empty">回收站为空。</p>'));
+    }).join('') : '<p class="empty">回收站为空。</p>'), { kind: 'trash' });
     logTrashOpen = true;
     el.detailTrashClear.classList.toggle('hidden', !items.length);
   }
@@ -3366,6 +3467,13 @@
     return backupLocations.get('update-folder') || backupLocations.get('import-folder');
   }
 
+  function updateLocationKey() { return backupLocations.get('update-folder') ? 'update-folder' : 'import-folder'; }
+
+  function folderLocationLabel(key) {
+    var handle = backupLocations.get(key), address = backupLocations.address(key);
+    return address ? address + '（手动记录）' : handle ? handle.name : '尚未选择';
+  }
+
   function renderBackupLocations() {
     if (!backupLocations) { return; }
     var folderMode = el.backupFormat.value !== 'file';
@@ -3375,12 +3483,90 @@
     var labels = [];
     if (exported) { labels.push('上次导出位置：' + exported.name); }
     if (imported && !folderMode) { labels.push('上次导入：' + imported.name); }
-    el.folderUpdateLocation.textContent = updated ? '更新位置：' + updated.name : '更新位置：尚未选择';
+    el.folderUpdateLocation.textContent = '更新位置：' + folderLocationLabel(updateLocationKey());
+    el.viewFolderPath.classList.toggle('hidden', !updated);
     var importDirectory = backupLocations.get('import-folder');
-    el.folderImportLocation.textContent = importDirectory ? '导入位置：' + importDirectory.name : '导入位置：尚未选择';
+    el.folderImportLocation.textContent = '导入位置：' + folderLocationLabel('import-folder');
+    el.viewImportFolderPath.classList.toggle('hidden', !importDirectory);
+    var addressInput = document.getElementById('savedFolderAddress');
+    if (addressInput && addressInput.dataset.locationKey && !addressInput.dataset.edited) {
+      addressInput.value = backupLocations.address(addressInput.dataset.locationKey);
+    }
     el.backupLocationHint.textContent = labels.length ? labels.join('；') :
       window.showDirectoryPicker ? (folderMode ? '更新和导入直接使用上次路径，首次使用时选择文件夹。' : '导出和导入时会打开上次使用的位置。') : '保存和选择位置由浏览器管理。';
   }
+
+  function showFolderLocation(forUpdate) {
+    var key = forUpdate ? updateLocationKey() : 'import-folder';
+    var directory = backupLocations.get(key);
+    if (backupBusy || !directory) { return; }
+    var session = ++backupSession, selected = null, comparison = 0;
+    openDetailModal(forUpdate ? '上次更新位置' : '上次导入位置',
+      '<p class="backup-summary">目录名：' + escapeHtml(directory.name) + '</p>' +
+      '<p class="hint">完整路径可在系统选择窗口的地址栏查看。Windows 下按 Alt+D，再按 Ctrl+C 可复制。选中目录后可核对它是否为上次的位置。</p>' +
+      '<div class="log-actions"><button type="button" id="locateSavedFolder" class="btn">在系统窗口查看</button>' +
+      (forUpdate ? '<button type="button" id="checkLocatedFolder" class="btn ghost hidden">设为更新位置并检查</button>' : '') + '</div>' +
+      '<p class="backup-meta" role="status" id="folderIdentityStatus"></p>' +
+      '<label class="folder-address-field">完整路径（手动记录）<input id="savedFolderAddress" type="text" placeholder="粘贴从地址栏复制的完整路径" autocomplete="off"></label>' +
+      '<p class="backup-meta" role="status" id="folderAddressStatus"></p>');
+    var locate = document.getElementById('locateSavedFolder'), use = document.getElementById('checkLocatedFolder');
+    var identity = document.getElementById('folderIdentityStatus'), input = document.getElementById('savedFolderAddress');
+    var feedback = document.getElementById('folderAddressStatus');
+    input.dataset.locationKey = key;
+    input.value = backupLocations.address(key);
+    locate.disabled = !window.showDirectoryPicker;
+    function active() { return session === backupSession && backupLocations.get(key) === directory; }
+    locate.addEventListener('click', async function () {
+      var attempt = ++comparison;
+      selected = null;
+      if (use) { use.classList.add('hidden'); }
+      identity.textContent = '';
+      input.disabled = false;
+      locate.disabled = true;
+      try {
+        var picked = await window.showDirectoryPicker({ id: 'tiandao-locate-folder', startIn: directory, mode: 'read' });
+        if (!active() || attempt !== comparison) { return; }
+        selected = picked;
+        if (use) { use.classList.remove('hidden'); }
+        locate.disabled = false;
+        input.disabled = true;
+        identity.textContent = '正在核对所选目录…';
+        var same = directory === picked || await directory.isSameEntry(picked);
+        if (!active() || attempt !== comparison) { return; }
+        identity.textContent = same ? '已核对，选中的是上次的同一目录。' : '所选目录与上次的位置不同。';
+        input.disabled = !same;
+      } catch (error) {
+        if (active() && attempt === comparison && error.name !== 'AbortError') {
+          identity.textContent = '浏览器未能核对这个位置。可以通过「更改路径」重新选择备份目录。';
+        }
+      } finally { if (active() && attempt === comparison) { locate.disabled = false; } }
+    });
+    if (use) {
+      use.addEventListener('click', function () {
+        if (!active() || !selected) { return; }
+        closeDetailModal();
+        updateBackupFolder({ selectedDirectory: selected });
+      });
+    }
+    input.addEventListener('input', async function () {
+      input.dataset.edited = 'true';
+      var raw = input.value, address = raw.trim().replace(/^"([^"]+)"$/, '$1');
+      var windowsPath = /^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/.test(address);
+      var leaf = address.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+      if (address && ((!windowsPath && !address.startsWith('/')) ||
+          (windowsPath ? leaf.toLowerCase() !== directory.name.toLowerCase() : leaf !== directory.name))) {
+        feedback.textContent = '请粘贴以「' + directory.name + '」结尾的完整目录路径。';
+        return;
+      }
+      if (!active()) { return; }
+      var saved = await backupLocations.rememberAddress(key, directory, address);
+      if (active() && input.value === raw) {
+        feedback.textContent = saved ? (address ? '已记录显示地址。' : '已清除显示地址。') : '本页已更新，浏览器未能保存地址。';
+      }
+    });
+  }
+  el.viewFolderPath.addEventListener('click', function () { showFolderLocation(true); });
+  el.viewImportFolderPath.addEventListener('click', function () { showFolderLocation(false); });
 
   function renderBackupFormat() {
     var folderMode = el.backupFormat.value !== 'file';
@@ -3392,7 +3578,12 @@
     renderBackupLocations();
   }
 
-  el.backupFormat.addEventListener('change', renderBackupFormat);
+  // 同一标签刷新继续当前备份形式，新开的页面仍从文件夹开始。
+  if (readTabValue('backup-format') === 'file') { el.backupFormat.value = 'file'; }
+  el.backupFormat.addEventListener('change', function () {
+    if (!writeTabValue('backup-format', el.backupFormat.value)) { toast('当前标签无法保存备份形式。', { level: 'WARN', transient: true }); }
+    renderBackupFormat();
+  });
   renderBackupFormat();
 
   function exportSelectedBackup() {
@@ -3561,10 +3752,11 @@
 
   function syncBackupState() {
     var latest = window.localStorage.getItem(STORAGE_KEY);
-    if (latest && latest !== JSON.stringify(persistedSnapshot)) {
+    if (latest && latest !== lastPrimaryRaw) {
       var parsed = readBackupText(latest);
       state = mergeConcurrentState(parsed);
       persistedSnapshot = cloneState(parsed);
+      lastPrimaryRaw = latest;
     }
   }
 
@@ -3652,27 +3844,167 @@
       data.trashEntries.length + ' 条回收站日志 · ' + data.notifications.length + ' 条提示';
   }
 
-  function beginFolderOperation(title) {
+  function beginFolderOperation(title, message) {
     backupSession++;
     pendingImport = null; pendingFileUpdate = null; pendingFolderImport = null; pendingFolderUpdate = null;
-    openDetailModal(title, '<p class="backup-summary" role="status">正在读取和检查，请稍候……</p>');
+    openDetailModal(title, '<p id="folderOperationStatus" class="backup-summary" role="status">' +
+      escapeHtml(message || '正在读取和检查，请稍候……') + '</p>');
     return backupSession;
   }
 
-  async function resolveFolderSelection(directory, mode, session, exporting) {
+  function finishFolderOperation(check) {
+    if (check && folderUpdateCheck !== check) { return; }
+    window.clearTimeout(folderReadTimer);
+    folderUpdateCheck = null;
+    backupBusy = false;
+  }
+
+  function folderOperationStatus(session, message, waitingForUser) {
+    var status = document.getElementById('folderOperationStatus');
+    if (!status || session !== backupSession) { return; }
+    status.textContent = message;
+    if (!folderUpdateCheck) { return; }
+    window.clearTimeout(folderReadTimer);
+    if (waitingForUser) { return; }
+    // 只计读取无进展的时间，系统选择器、用户授权以及实际写入不限时。
+    folderReadTimer = window.setTimeout(function () {
+      if (session !== backupSession || !folderUpdateCheck) { return; }
+      var changingPath = status.dataset.changePath === 'true';
+      closeDetailModal();
+      openDetailModal('文件夹读取超时', '<p class="backup-warning" role="status">已连续 30 秒未收到读取进展。' +
+        escapeHtml(message) + '</p>');
+      offerFolderReselection(backupSession, changingPath, true);
+    }, 30000);
+  }
+
+  function offerFolderDrop(container, session, changingPath) {
+    if (!window.DataTransferItem || !DataTransferItem.prototype.getAsFileSystemHandle) { return; }
+    var zone = document.createElement('div');
+    zone.id = 'folderDrop'; zone.className = 'folder-drop';
+    zone.textContent = '也可将备份文件夹从资源管理器拖到这里，重新连接。';
+    zone.addEventListener('dragover', function (event) {
+      event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; zone.classList.add('dragging');
+    });
+    zone.addEventListener('dragleave', function () { zone.classList.remove('dragging'); });
+    zone.addEventListener('drop', async function (event) {
+      event.preventDefault(); event.stopPropagation(); zone.classList.remove('dragging');
+      var files = Array.from(event.dataTransfer.items).filter(function (item) { return item.kind === 'file'; });
+      if (files.length !== 1) { zone.textContent = '请拖入一个包含备份清单的文件夹。'; return; }
+      try {
+        var handle = await files[0].getAsFileSystemHandle();
+        if (session !== backupSession || !zone.isConnected || (backupBusy && !folderUpdateCheck)) { return; }
+        if (!handle || handle.kind !== 'directory') { zone.textContent = '请拖入整个备份文件夹。'; return; }
+        closeDetailModal();
+        updateBackupFolder({ changePath: changingPath, selectedDirectory: handle });
+      } catch (error) { zone.textContent = '无法打开拖入的目录，可点击「重新选择文件夹」。'; }
+    });
+    container.appendChild(zone);
+  }
+
+  function offerFolderReselection(session, changingPath, timedOut) {
+    if (session !== backupSession || document.getElementById('folderRecoveryActions')) { return; }
+    var recovery = document.createElement('div');
+    recovery.id = 'folderRecoveryActions';
+    var actions = document.createElement('div');
+    actions.className = 'log-actions';
+    function action(id, label, callback, primary) {
+      var button = document.createElement('button');
+      button.type = 'button'; button.className = primary ? 'btn' : 'btn ghost'; button.id = id;
+      button.textContent = label;
+      button.addEventListener('click', function () {
+        if (session !== backupSession) { return; }
+        closeDetailModal();
+        callback();
+      });
+      actions.appendChild(button);
+    }
+    if (timedOut) {
+      action('folderReadRetry', changingPath ? '重试选择位置' : '重试更新', function () { updateBackupFolder({ changePath: changingPath }); }, true);
+    }
+    action(timedOut ? 'folderReadChange' : 'folderChooseAgain', '重新选择文件夹', function () {
+      updateBackupFolder({ changePath: changingPath, freshPicker: true });
+    });
+    if (rememberedUpdateFolder()) {
+      action('folderShowLast', '查看上次位置', function () { showFolderLocation(true); });
+    }
+    recovery.appendChild(actions);
+    offerFolderDrop(recovery, session, changingPath);
+    el.detailBody.appendChild(recovery);
+  }
+
+  function folderPermissionError(error) {
+    return error.name === 'NotAllowedError' || error.name === 'SecurityError';
+  }
+
+  function askFolderPermission(directory, mode, session, requestNow) {
+    var signal = folderUpdateCheck.signal;
+    signal.throwIfAborted();
+    var action = mode === 'read' ? '读取' : '写入';
+    folderOperationStatus(session, '浏览器需要授权才能' + action + '「' + directory.name + '」。', true);
+    var grant = document.createElement('button');
+    grant.type = 'button'; grant.className = 'btn';
+    grant.id = mode === 'read' ? 'folderGrantRead' : 'folderGrantWrite';
+    grant.textContent = '授权' + action;
+    document.getElementById('folderOperationStatus').after(grant);
+    return new Promise(function (resolve, reject) {
+      function cancelled() { reject(signal.reason); }
+      signal.addEventListener('abort', cancelled, { once: true });
+      async function request() {
+        grant.disabled = true;
+        folderOperationStatus(session, '请在浏览器中允许' + action + '「' + directory.name + '」。也可重新选择文件夹。', true);
+        try {
+          var permission = await directory.requestPermission({ mode: mode });
+          if (signal.aborted) { return; }
+          if (permission === 'granted') {
+            signal.removeEventListener('abort', cancelled);
+            grant.remove(); resolve(); return;
+          }
+        } catch (error) {
+          if (signal.aborted) { return; }
+          if (!folderPermissionError(error) && error.name !== 'AbortError') { reject(error); return; }
+        }
+        folderOperationStatus(session, '尚未获得' + action + '权限。可再次授权或重新选择文件夹。', true);
+        grant.disabled = false;
+      }
+      grant.addEventListener('click', request, { signal: signal });
+      if (requestNow) { request(); }
+    });
+  }
+
+  function manifestProgress(session) {
+    return function (stage, directory, bytes) {
+      var labels = { locate: '正在定位备份清单', list: '按名称定位尚未返回，正在当前目录中查找备份清单',
+        open: '已找到备份清单，正在打开文件', text: '正在读取备份清单正文' + (Number.isFinite(bytes) ? '（' + bytes + ' 字节）' : ''),
+        parse: '正在解析备份清单', identify: '正在识别所选目录和备份位置' };
+      folderOperationStatus(session, '「' + directory.name + '」' + labels[stage] + '…');
+    };
+  }
+
+  async function readFolderManifest(directory, session) {
+    var options = { signal: folderUpdateCheck && folderUpdateCheck.signal, onStage: manifestProgress(session) };
+    try { return await TianDaoFolder.readManifest(directory, options); }
+    catch (error) {
+      if (!folderPermissionError(error) || session !== backupSession) { throw error; }
+    }
+    // 优先复用这次点击的用户激活；过期时由「授权读取」按钮发起申请。
+    if (!directory.requestPermission) { throw new Error('请通过「更改路径」重新选择并授权备份文件夹。'); }
+    if (folderUpdateCheck) {
+      await askFolderPermission(directory, 'read', session, navigator.userActivation && navigator.userActivation.isActive);
+    } else if (await directory.requestPermission({ mode: 'read' }) !== 'granted') {
+      throw new Error('未获得文件夹读取权限，请重新授权或选择包含备份清单的文件夹。');
+    }
+    if (session !== backupSession) { throw new DOMException('操作已取消', 'AbortError'); }
+    return TianDaoFolder.readManifest(directory, options);
+  }
+
+  async function resolveFolderSelection(directory, session, exporting) {
     var identified = await TianDaoFolder.inspectDirectory(directory,
       [backupLocations.get('update-folder'), backupLocations.get('import-folder')].filter(Boolean),
-      [backupLocations.get('export-folder')].filter(Boolean));
+      [backupLocations.get('export-folder')].filter(Boolean), folderUpdateCheck && folderUpdateCheck.signal, manifestProgress(session));
     if (session !== backupSession) { throw new DOMException('操作已取消', 'AbortError'); }
     if (identified.kind === 'inside') {
       directory = identified.directory;
-      if (directory.queryPermission && await directory.queryPermission({ mode: mode }) !== 'granted') {
-        if (session !== backupSession) { throw new DOMException('操作已取消', 'AbortError'); }
-        if (!directory.requestPermission || await directory.requestPermission({ mode: mode }) !== 'granted') {
-          throw new Error('所选位置在天道酬勤目录内部，请授权所属目录，或直接选择包含「备份清单.json」的外层文件夹。');
-        }
-      }
-      return TianDaoFolder.readManifest(directory);
+      return readFolderManifest(directory, session);
     }
     if (identified.kind === 'root') { return identified.header; }
     if (identified.kind === 'internal') {
@@ -3686,13 +4018,36 @@
     throw new Error('未找到天道酬勤目录。请选择包含「备份清单.json」的文件夹，或它的上一级目录。');
   }
 
+  function folderDocumentProgress(session) {
+    var lastReport = 0;
+    var labels = { compare: '正在对比文档摘要', read: '正在读取磁盘文档', verify: '正在核验磁盘文件' };
+    return function (stage, done, total) {
+      var now = performance.now();
+      if (done > 0 && done < total && now - lastReport < 100) { return; }
+      lastReport = now;
+      folderOperationStatus(session, labels[stage] + '（' + done + '/' + total + '）');
+    };
+  }
+
   async function prepareFolderUpdate(header, session, reread) {
-    var snapshot = await TianDaoFolder.readDirectory(header.directory, null, header, reread ? undefined : state);
+    var snapshot = await TianDaoFolder.readDirectory(header.directory, null, header, reread ? undefined : state, {
+      signal: folderUpdateCheck && folderUpdateCheck.signal,
+      previousRecords: !reread && lastFolderPreview && lastFolderPreview.directory === header.directory ? lastFolderPreview.records : [],
+      onProgress: folderDocumentProgress(session)
+    });
     if (session !== backupSession) { return; }
-    if (snapshot.records.some(function (record) { return record.error; })) { throw new Error('文件夹含缺失或无效文档，不能更新。'); }
+    var invalid = snapshot.records.find(function (record) { return record.error; });
+    if (invalid) { throw new Error('无法更新「' + invalid.name + '」：' + invalid.error); }
+    folderOperationStatus(session, '正在核对记录和冲突…');
+    await new Promise(function (resolve) { window.setTimeout(resolve, 0); });
+    if (session !== backupSession) { return; }
     var existing = validateBackupState(TianDaoFolder.assemble(snapshot.records.map(function (record) { return record.document; }), defaultState()));
-    await backupLocations.remember('update-folder', header.directory);
-    if (session !== backupSession) { return; }
+    if (backupLocations.get('update-folder') !== header.directory) {
+      var importAddress = backupLocations.get('import-folder') === header.directory && backupLocations.address('import-folder');
+      backupLocations.remember('update-folder', header.directory);
+      if (importAddress) { backupLocations.rememberAddress('update-folder', header.directory, importAddress); }
+    }
+    lastFolderPreview = { directory: header.directory, records: snapshot.records.filter(function (record) { return record.verifiedSha256; }) };
     syncBackupState();
     pendingFolderUpdate = { snapshot: snapshot, choices: {}, existing: existing };
     renderFolderUpdate(undefined, reread ? '文件夹内容已变化，已重新读取。请核对最新结果后再确认。' : '');
@@ -3717,6 +4072,7 @@
     if (backupBusy) { return; }
     backupBusy = true;
     var session = beginFolderOperation('导出为文件夹');
+    var check;
     try {
       syncBackupState();
       var snapshot = cloneState(state);
@@ -3728,9 +4084,15 @@
       }
       var parent = await window.showDirectoryPicker(backupLocations.options('export-folder', { mode: 'readwrite' }));
       await backupLocations.ready;
-      var target = await resolveFolderSelection(parent, 'readwrite', session, true);
+      var target = await resolveFolderSelection(parent, session, true);
       if (session !== backupSession) { return; }
-      if (target.directory) { await prepareFolderUpdate(target, session); return; }
+      if (target.directory) {
+        check = new AbortController();
+        folderUpdateCheck = check;
+        folderOperationStatus(session, '已找到现有备份，正在检查文档…');
+        await prepareFolderUpdate(target, session);
+        return;
+      }
       await backupLocations.remember('export-folder', parent);
       if (session !== backupSession) { return; }
       var directory = await TianDaoFolder.uniqueDirectory(parent, name);
@@ -3741,9 +4103,8 @@
       if (session === backupSession) { closeDetailModal(); }
       toast('已导出文件夹「' + directory.name + '」，包含属性、任务与成就、界面设置和日期文档。', { level: 'SYSTEM', transient: true });
     } catch (error) {
-      if (session === backupSession) { closeDetailModal(); }
-      backupError(error);
-    } finally { backupBusy = false; }
+      if (session === backupSession) { closeDetailModal(); backupError(error); }
+    } finally { finishFolderOperation(check); }
   }
 
   function renderFolderDocuments() {
@@ -3794,16 +4155,12 @@
       await backupLocations.ready;
       if (session !== backupSession) { return; }
       var directory = changingPath ? null : backupLocations.get('import-folder');
+      var remembered = !!directory;
       if (!directory) {
         directory = await window.showDirectoryPicker(backupLocations.options('import-folder', { mode: 'read' }));
-      } else if (directory.queryPermission && await directory.queryPermission({ mode: 'read' }) !== 'granted') {
-        if (session !== backupSession) { return; }
-        if (!directory.requestPermission || await directory.requestPermission({ mode: 'read' }) !== 'granted') {
-          throw new Error('未获得文件夹读取权限。可再次点击导入进行授权，或点击导入位置旁的「更改路径」选择其他文件夹。');
-        }
       }
       if (session !== backupSession) { return; }
-      var header = await resolveFolderSelection(directory, 'read', session);
+      var header = remembered ? await readFolderManifest(directory, session) : await resolveFolderSelection(directory, session);
       if (session !== backupSession) { return; }
       var snapshot = await TianDaoFolder.readDirectory(header.directory, validateFolderDocument, header);
       if (session === backupSession) { await backupLocations.remember('import-folder', header.directory); }
@@ -3834,40 +4191,51 @@
     finally { backupBusy = false; }
   }
 
-  async function updateBackupFolder(changePath) {
+  async function updateBackupFolder(options = {}) {
     if (backupBusy) { return; }
     if (!window.showDirectoryPicker) { toast('更新文件夹需要桌面版 Chrome 或 Edge 的文件夹写入支持。', { level: 'WARN' }); return; }
     backupBusy = true;
-    var changingPath = changePath === true;
-    var session = beginFolderOperation(changingPath ? '更改更新路径' : '更新文件夹');
+    var changingPath = options.changePath === true, freshPicker = options.freshPicker === true;
+    var session = beginFolderOperation(changingPath ? '更改更新路径' : '更新文件夹', '正在获取上次的更新位置…');
+    if (changingPath) { document.getElementById('folderOperationStatus').dataset.changePath = 'true'; }
+    var check = new AbortController();
+    folderUpdateCheck = check;
+    folderOperationStatus(session, '正在获取上次的更新位置…');
     try {
-      await backupLocations.ready;
+      // 导入位置可能先从 IndexedDB 返回，等更新位置读完再决定是否回退。
+      if (!options.selectedDirectory && !changingPath && !freshPicker && !backupLocations.get('update-folder')) { await backupLocations.ready; }
       if (session !== backupSession) { return; }
-      var directory = changingPath ? null : rememberedUpdateFolder();
+      var remembered = !options.selectedDirectory && !changingPath && !freshPicker && rememberedUpdateFolder();
+      var directory = options.selectedDirectory || remembered;
       if (!directory) {
-        directory = await window.showDirectoryPicker(backupLocations.options('update-folder', { mode: 'readwrite' }));
-      } else if (directory.queryPermission && await directory.queryPermission({ mode: 'readwrite' }) !== 'granted') {
-        if (session !== backupSession) { return; }
-        if (!directory.requestPermission || await directory.requestPermission({ mode: 'readwrite' }) !== 'granted') {
-          throw new Error('未获得文件夹读写权限。可再次点击更新进行授权，或点击「更改路径」选择其他备份文件夹。');
-        }
+        folderOperationStatus(session, '请在浏览器弹出的窗口中选择备份文件夹。', true);
+        directory = await window.showDirectoryPicker(freshPicker ? { id: 'tiandao-update-folder', mode: 'read' } :
+          backupLocations.options('update-folder', { mode: 'read' }));
       }
       if (session !== backupSession) { return; }
-      var header = await resolveFolderSelection(directory, 'readwrite', session);
+      offerFolderReselection(session, changingPath);
+      // 记住的是已经识别的根目录。清单丢失时直接报告，不遍历所有历史版本。
+      var header = remembered ? await readFolderManifest(directory, session) : await resolveFolderSelection(directory, session);
       if (session !== backupSession) { return; }
       if (changingPath) {
         // 更改位置只检查清单；全部文档在真正更新时再读取和验证。
-        await backupLocations.remember('update-folder', header.directory);
+        folderOperationStatus(session, '正在保存更新位置…', true);
+        var savedPath = await backupLocations.remember('update-folder', header.directory);
         if (session !== backupSession) { return; }
         closeDetailModal();
-        toast('更新位置已改为「' + header.name + '」。点击「更新文件夹」即可使用。', { level: 'SYSTEM' });
+        toast('更新位置已改为「' + header.name + '」。' + (savedPath ? '点击「更新文件夹」即可使用。' : '位置仅在本页有效，刷新后需重新选择。'),
+          { level: savedPath ? 'SYSTEM' : 'WARN' });
         return;
       }
       await prepareFolderUpdate(header, session);
     } catch (error) {
-      if (session === backupSession) { closeDetailModal(); }
-      backupError(error);
-    } finally { backupBusy = false; }
+      if (session === backupSession) {
+        closeDetailModal();
+        backupError(error.name === 'NotFoundError' ? new Error('找不到备份清单，请通过「更改路径」选择备份文件夹。') : error);
+      }
+    } finally {
+      finishFolderOperation(check);
+    }
   }
 
   function renderFolderUpdate(baseline, message) {
@@ -3884,7 +4252,8 @@
       ['achievements', '成就', '项'], ['trashEntries', '回收站日志', '条']].filter(function (item) {
       return additions[item[0]] > 0;
     }).map(function (item) { return item[1] + ' ' + additions[item[0]] + ' ' + item[2]; }).join(' · ');
-    openDetailModal('检查文件夹更新', '<p class="backup-summary">文件夹：' + escapeHtml(pending.snapshot.name) +
+    var location = pending.snapshot.directory === rememberedUpdateFolder() ? folderLocationLabel(updateLocationKey()) : pending.snapshot.name;
+    openDetailModal('检查文件夹更新', '<p class="backup-summary">文件夹：' + escapeHtml(location) +
       '</p><p class="hint">更新会保留文件夹独有的记录，冲突可逐项选择。确认时会核对磁盘内容。</p>' +
       (changed || message ? '<p class="backup-warning">' + escapeHtml(message || '当前数据已变化，请重新检查并确认。') + '</p>' : '') +
       '<div class="backup-summary" id="folderUpdateSummary" role="status"><strong>预计新增 ' + additions.total + ' 条记录</strong>' +
@@ -3908,6 +4277,7 @@
       pending.prepared = prepared;
       prepared.writer.then(function (writer) {
         if (pending !== pendingFolderUpdate || prepared !== pending.prepared) { return; }
+        prepared.readyWriter = writer;
         var summary = document.getElementById('folderWriteSummary');
         if (!summary) { return; }
         summary.textContent = writer.unchanged ? '与备份清单一致，无需更新，可以直接关闭。' : writer.changed ?
@@ -3924,10 +4294,9 @@
     var result = plan.conflicts.length ? TianDaoBackup.preserveDisplacedEntries(pending.existing, plan.state, new Date().toISOString()) : Object.assign({}, plan.state);
     result.ui = cloneState(state.ui); result.viewDate = state.viewDate; result.entryCategory = state.entryCategory;
     result.focus = state.focus;
-    var coversCurrent = backupFingerprint(result, true) === pending.baseline || TianDaoBackup.planMerge(result, state, {}, defaultState()).conflicts.length === 0;
     return {
       settings: JSON.stringify([result.ui, result.viewDate]),
-      fingerprint: TianDaoBackupStatus.fingerprint(coversCurrent ? state : result),
+      result: result,
       writer: TianDaoFolder.prepareDirectoryWrite(pending.snapshot.directory, result, newBackupFilename().replace(/\.json$/, ''), pending.snapshot)
     };
   }
@@ -3936,6 +4305,8 @@
     if (backupBusy || !pendingFolderUpdate) { return; }
     backupBusy = true;
     var pending = pendingFolderUpdate, session = backupSession;
+    var check = new AbortController(), committingToDisk = false;
+    folderUpdateCheck = check;
     pending.committing = true;
     el.detailFolderAction.disabled = true;
     el.detailFolderAction.textContent = '正在核验并更新…';
@@ -3953,9 +4324,38 @@
         return;
       }
       if (!prepared) { prepared = prepareReviewedFolderWrite(pending); }
-      var writer = await prepared.writer;
-      var written = await writer.commit(function () { return session === backupSession; });
-      recordBackupSaved(prepared.fingerprint, pending.snapshot.name + '/');
+      var writer = prepared.readyWriter || await prepared.writer;
+      if (session !== backupSession) { return; }
+      var directory = pending.snapshot.directory;
+      var requestingWrite = !writer.unchanged && typeof directory.requestPermission === 'function';
+      if (requestingWrite) {
+        openDetailModal('更新文件夹', '<p id="folderOperationStatus" class="backup-summary" role="status"></p>');
+        offerFolderReselection(session);
+        await askFolderPermission(directory, 'readwrite', session, true);
+        if (session !== backupSession) { return; }
+        document.getElementById('folderRecoveryActions').remove();
+        folderOperationStatus(session, '正在核验并更新文件夹…', true);
+      }
+      syncBackupState();
+      var latest = backupFingerprint(state, true);
+      if (latest !== pending.baseline || prepared.settings !== JSON.stringify([state.ui, state.viewDate])) {
+        renderFolderUpdate(latest, (requestingWrite ? '等待授权时' : '') + '页面数据或设置已变化，请核对后再确认。');
+        return;
+      }
+      var coversCurrent = backupFingerprint(prepared.result, true) === pending.baseline ||
+        TianDaoBackup.planMerge(prepared.result, state, {}, defaultState()).conflicts.length === 0;
+      var fingerprint = TianDaoBackupStatus.fingerprint(coversCurrent ? state : prepared.result);
+      // 授权等待可以退出。开始实际提交后，由写入流程持有锁直至结束。
+      committingToDisk = !writer.unchanged;
+      var readOptions;
+      if (committingToDisk) { folderUpdateCheck = null; }
+      else {
+        openDetailModal('核验磁盘内容', '<p id="folderOperationStatus" class="backup-summary" role="status"></p>');
+        offerFolderReselection(session);
+        readOptions = { signal: check.signal, onProgress: folderDocumentProgress(session) };
+      }
+      var written = await writer.commit(function () { return session === backupSession; }, readOptions);
+      recordBackupSaved(fingerprint, pending.snapshot.name + '/');
       if (session === backupSession) { closeDetailModal(); }
       var message = written.unchanged ? '文件夹已是最新，无需写入。' : written.changed ?
         '文件夹已更新：写入 ' + written.changed + ' 份文档，沿用 ' + written.reused + ' 份。上一版本已保留。' :
@@ -3965,18 +4365,25 @@
       if (session !== backupSession) { return; }
       if (error.name === 'FolderSnapshotChangedError') {
         try {
-          openDetailModal('重新检查文件夹', '<p class="backup-summary" role="status">文件夹内容已变化，正在读取最新文档……</p>');
-          var header = await TianDaoFolder.readManifest(pending.snapshot.directory);
+          committingToDisk = false;
+          folderUpdateCheck = check;
+          openDetailModal('重新检查文件夹', '<p id="folderOperationStatus" class="backup-summary" role="status">文件夹内容已变化，正在读取最新文档……</p>');
+          folderOperationStatus(session, '文件夹内容已变化，正在重新读取备份清单…');
+          offerFolderReselection(session);
+          var header = await readFolderManifest(directory, session);
           if (session === backupSession) { await prepareFolderUpdate(header, session, true); }
           return;
         } catch (readError) { error = readError; }
       }
       if (session === backupSession) { closeDetailModal(); backupError(error); }
-    } finally { pending.committing = false; backupBusy = false; }
+    } finally {
+      pending.committing = false;
+      finishFolderOperation(committingToDisk ? null : check);
+    }
   }
 
-  el.updateFolder.addEventListener('click', updateBackupFolder);
-  el.changeFolderPath.addEventListener('click', function () { updateBackupFolder(true); });
+  el.updateFolder.addEventListener('click', function () { updateBackupFolder(); });
+  el.changeFolderPath.addEventListener('click', function () { updateBackupFolder({ changePath: true }); });
   el.changeImportFolderPath.addEventListener('click', function () { importBackupFolder(true); });
   el.importFolderFiles.addEventListener('change', function () {
     var files = Array.from(el.importFolderFiles.files || []);
@@ -4018,15 +4425,18 @@
       '><span>覆盖当前数据<small>以导入文件为准，替换当前全部数据。</small></span></label>') + '</fieldset>';
   }
 
-  function showImportModal() {
+  function showImportModal(draft) {
     backupSession++;
     pendingImport = null;
     pendingFileUpdate = null;
     pendingFolderImport = null;
     pendingFolderUpdate = null;
-    importMode = 'merge';
+    var text = draft && typeof draft.text === 'string' ? draft.text : '';
+    importMode = draft && draft.mode === 'replace' ? 'replace' : 'merge';
     openDetailModal('启封系统数据', importModesHtml() + '<p class="hint backup-hint">选择备份文件，或粘贴数据后点击「检查数据」。检查期间不会修改当前记录。</p>' +
-      '<textarea id="importJsonInput" class="import-json-input" spellcheck="false" placeholder="此处显示系统被封印数据"></textarea>');
+      '<textarea id="importJsonInput" class="import-json-input" spellcheck="false" placeholder="此处显示系统被封印数据"></textarea>',
+      { kind: 'import', mode: importMode, text: text });
+    document.getElementById('importJsonInput').value = text;
     el.detailPasteImport.classList.remove('hidden');
     el.detailUploadImport.textContent = '检查数据';
     el.detailUploadImport.classList.remove('hidden');
@@ -4105,7 +4515,8 @@
         (plan.conflicts.length ? '<div class="backup-bulk"><button type="button" class="btn ghost" data-backup-all="current">全部保留当前</button>' +
           '<button type="button" class="btn ghost" data-backup-all="incoming">全部采用导入</button></div>' : '<p class="hint">没有冲突，可以直接兼容扩充。</p>') +
         '<p class="hint">当前日志被替换的部分会保存在个人日志回收站。</p>' + renderBackupConflicts(plan, '当前数据', '导入数据', true) :
-        '<p class="backup-warning">确认后将替换当前的 ' + state.entries.length + ' 条时间记录、' + state.notes.length + ' 条备注及全部属性、技能、任务和点数。原有日志被替换或移除的部分会保存在个人日志回收站。</p>'));
+        '<p class="backup-warning">确认后将替换当前的 ' + state.entries.length + ' 条时间记录、' + state.notes.length + ' 条备注及全部属性、技能、任务和点数。原有日志被替换或移除的部分会保存在个人日志回收站。</p>'),
+      pending.fromPaste ? detailView : null);
     el.detailUploadImport.textContent = merging ? '确认兼容扩充' : '确认覆盖导入';
     el.detailUploadImport.disabled = merging && plan.unresolved > 0;
     el.detailUploadImport.classList.remove('hidden');
@@ -4116,10 +4527,16 @@
     }
   }
 
+  el.detailBody.addEventListener('input', function (event) {
+    if (event.target.id !== 'importJsonInput' || !detailView) { return; }
+    detailView.text = event.target.value;
+    saveDetailView(detailView);
+  });
   el.detailBody.addEventListener('change', function (event) {
     if (event.target.name !== 'backupImportMode') { return; }
     importMode = event.target.value;
     if (pendingImport && pendingImport.partial) { importMode = 'merge'; }
+    if (detailView && detailView.kind === 'import') { detailView.mode = importMode; saveDetailView(detailView); }
     if (pendingImport) {
       renderImportReview();
       el.detailBody.querySelector('input[name="backupImportMode"][value="' + importMode + '"]').focus({ preventScroll: true });
@@ -4216,7 +4633,9 @@
       return;
     }
     navigator.clipboard.readText().then(function (text) {
+      if (!input.isConnected || !detailView || detailView.kind !== 'import') { return; }
       input.value = text;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
       input.focus();
       toast('JSON 数据已粘贴到导入框。', { level: 'SYSTEM' });
     }, function () {
@@ -4241,7 +4660,9 @@
     try {
       var imported = readBackupText(rawText);
       syncBackupState();
-      pendingImport = { imported: imported, name: filename || '粘贴的数据', choices: {}, baseline: backupFingerprint(state) };
+      var fromPaste = !filename && detailView && detailView.kind === 'import';
+      if (fromPaste) { detailView.text = rawText; }
+      pendingImport = { imported: imported, name: filename || '粘贴的数据', fromPaste: fromPaste, choices: {}, baseline: backupFingerprint(state) };
       renderImportReview();
     } catch (e) {
       toast('导入文件格式异常，数据未变更。' + (e instanceof SyntaxError ? '' : e.message), { level: 'ERROR' });
@@ -4290,6 +4711,7 @@
   el.resetAll.addEventListener('click', function () {
     openConfirmModal('确认重置全部本地数据？此操作不可撤销，请宿主先导出备份。', function () {
       if (!commitChange(function () { state = defaultState(); }, '重置保存失败，原数据已保留，请稍后重试。', true)) { return; }
+      saveDetailView(null);
       clearQuestUpgradeTimers();
       syncCollapseState();
       toast('系统已解绑，并恢复为初始状态。', { level: 'SYSTEM' });
@@ -4426,17 +4848,25 @@
     return (state.noteCompletions || []).some(function (item) { return item.id === note.id && item.hours < 0; });
   }
 
-  function allNotes() {
-    return state.notes.filter(function (note) { return !isRegressionNote(note); }).sort(function (a, b) {
-      return Date.parse(a.createdAt) - Date.parse(b.createdAt);
-    });
+  function currentNoteScope() {
+    var filter = state.ui.noteFilter;
+    var period = state.ui.notePeriod;
+    var range = period === 'all' ? null : TianDaoHistory.periodDates(state.viewDate, period);
+    var dateLabel = range ? range.startDate : '全部日期';
+    if (range && range.endDate !== range.startDate) { dateLabel += ' 至 ' + range.endDate; }
+    return { filter: filter, range: range, dateLabel: dateLabel,
+      label: { pending: '未完成', completed: '已完成', trash: '回收站' }[filter],
+      scrollKey: range ? filter + ':' + period + ':' + range.startDate : filter };
   }
 
-  function filteredNotes() {
-    var filter = state.ui.noteFilter || 'pending';
-    return allNotes().filter(function (note) {
-      if (filter === 'trash') { return !!note.deletedAt; }
-      return !note.deletedAt && (filter === 'completed' ? !!completionForNote(note.id) : !completionForNote(note.id));
+  function filteredNotes(scope) {
+    return state.notes.filter(function (note) {
+      if (scope.range && (note.date < scope.range.startDate || note.date > scope.range.endDate)) { return false; }
+      if (isRegressionNote(note)) { return false; }
+      if (scope.filter === 'trash') { return !!note.deletedAt; }
+      return !note.deletedAt && (scope.filter === 'completed' ? !!completionForNote(note.id) : !completionForNote(note.id));
+    }).sort(function (a, b) {
+      return Date.parse(a.createdAt) - Date.parse(b.createdAt);
     });
   }
 
@@ -4565,13 +4995,16 @@
   el.timelineNoteMarkers.addEventListener('click', function (event) {
     var marker = event.target.closest('[data-note-second]');
     if (!marker) { return; }
-    var second = Number(marker.getAttribute('data-note-second'));
+    showTimelineNotes(Number(marker.getAttribute('data-note-second')));
+  });
+  function showTimelineNotes(second) {
     var notes = notesByDate(state.viewDate).filter(function (note) { return Math.round(noteMinutes(note) * 60) === second; });
+    if (!notes.length) { return; }
     openDetailModal('备注 · ' + toClock(second / 60), notes.map(function (note) {
       return '<div class="detail-row detail-row-description"><span>' + escapeHtml(formatCreatedAt(note.createdAt)) +
         '</span><b>' + escapeHtml(note.text) + '</b></div>';
-    }).join(''));
-  });
+    }).join(''), { kind: 'notes', date: state.viewDate, second: second });
+  }
 
   function updateTimelineZoomLabel() {
     timelineCursors = normalizeTimelineCursors(timelineCursors, timelineZoom);
@@ -4727,7 +5160,8 @@
       '<div class="detail-row"><span>作为</span><b>' + escapeHtml(entry.activity) + '</b></div>' +
       '<div class="detail-row"><span>记录等级</span><b>' + escapeHtml(entry.level || 'INFO') + '</b></div>' +
       '<div class="detail-row"><span>投入时间</span><b>' + hours(entryDuration(entry)) + ' h</b></div>' +
-      '<div class="detail-row"><span>记录时间</span><b>' + escapeHtml(formatCreatedAt(entry.createdAt)) + '</b></div>');
+      '<div class="detail-row"><span>记录时间</span><b>' + escapeHtml(formatCreatedAt(entry.createdAt)) + '</b></div>',
+      { kind: 'entry', date: state.viewDate, id: entry.id });
     pendingEntryEdit = entry;
     el.detailFillBlank.textContent = '跳转到记录并修改';
     el.detailFillBlank.classList.remove('hidden');
@@ -4753,7 +5187,8 @@
     openDetailModal('空白时间段',
       '<div class="timeline-detail-time">开始：' + escapeHtml(start.date) + ' ' + toClock(start.minutes) + '<br>结束：' + escapeHtml(end.date) + ' ' + toClock(end.minutes) + '</div>' +
       '<div class="detail-row"><span>状态</span><b>尚未复写</b></div>' +
-      '<div class="detail-row"><span>持续时间</span><b>' + hours(blank.end - blank.start) + ' h</b></div>');
+      '<div class="detail-row"><span>持续时间</span><b>' + hours(blank.end - blank.start) + ' h</b></div>',
+      { kind: 'blank', date: state.viewDate, start: blank.start, end: blank.end });
     el.detailFillBlank.classList.remove('hidden');
   }
 
@@ -5025,14 +5460,26 @@
   }
 
   function renderNotes() {
-    var notes = filteredNotes();
-    var filter = state.ui.noteFilter || 'pending';
-    var label = { pending: '未完成', completed: '已完成', trash: '回收站' }[filter];
+    var scope = currentNoteScope();
+    var notes = filteredNotes(scope);
+    var filter = scope.filter;
     el.noteFilter.value = filter;
-    var filterSelect = customSelects.find(function (item) { return item.select === el.noteFilter; });
-    if (filterSelect) { syncCustomSelect(filterSelect); }
-    el.noteCountLabel.textContent = label + ' · ' + notes.length + ' 条';
-    el.clearNotes.textContent = filter === 'trash' ? '清空回收站' : '全部移入回收站';
+    el.notePeriod.value = state.ui.notePeriod;
+    [el.noteFilter, el.notePeriod].forEach(function (select) {
+      var item = customSelects.find(function (item) { return item.select === select; });
+      if (item) { syncCustomSelect(item); }
+    });
+    el.notePeriodNav.classList.toggle('hidden', !scope.range);
+    el.noteRangeLabel.textContent = scope.dateLabel;
+    if (scope.range) {
+      var navLabels = { day: ['前一天', '后一天'], week: ['上一周', '下一周'], month: ['上个月', '下个月'] }[state.ui.notePeriod];
+      el.prevNotePeriod.textContent = navLabels[0];
+      el.nextNotePeriod.textContent = navLabels[1];
+      el.prevNotePeriod.disabled = !isValidDateString(scope.range.previousDate);
+      el.nextNotePeriod.disabled = !isValidDateString(scope.range.nextDate);
+    }
+    el.noteCountLabel.textContent = scope.label + ' · ' + notes.length + ' 条';
+    el.clearNotes.textContent = filter === 'trash' ? (scope.range ? '彻底删除所示备注' : '清空回收站') : '移入回收站';
     el.noteView.innerHTML = notes.length ? notes.map(function (note) {
       var completion = completionForNote(note.id);
       var actions = '<div class="note-actions">' +
@@ -5047,15 +5494,21 @@
         '<div class="msg log-entry-activity">' + escapeHtml(note.text) + '</div>' +
         (completion ? '<div class="note-completion">' + (completion.hours < 0 ? '退步' : '已完成') + ' · ' + escapeHtml(completion.skillName) + ' ' + (completion.hours > 0 ? '+' : '') + completion.hours + ' 小时</div>' : '') +
         (note.deletedAt ? '<div class="trash-entry-meta">删除于 ' + escapeHtml(formatCreatedAt(note.deletedAt)) + '</div>' : '') + '</div></div>';
-    }).join('') : '<div class="empty">' + (filter === 'trash' ? '回收站为空。' : '暂无' + label + '备注。') + '</div>';
-    el.noteView.scrollTop = state.ui.noteScrollTops[filter];
+    }).join('') : '<div class="empty">' + (scope.range ? '此时段' : '') + '暂无' + (filter === 'trash' ? '已删除的' : scope.label) + '备注。</div>';
+    el.noteView.scrollTop = state.ui.noteScrollTops[scope.scrollKey] || 0;
+  }
+
+  function rememberNoteScroll() {
+    if (!el.noteView.clientHeight) { return; }
+    var key = currentNoteScope().scrollKey;
+    var top = Math.max(0, el.noteView.scrollTop);
+    if (top || state.ui.noteScrollTops[key]) { state.ui.noteScrollTops[key] = top; }
   }
 
   el.noteView.addEventListener('scroll', function () {
     if (!el.noteView.clientHeight) { return; }
-    state.ui.noteScrollTops[state.ui.noteFilter] = Math.max(0, el.noteView.scrollTop);
-    if (saveTimer) { window.clearTimeout(saveTimer); }
-    saveTimer = window.setTimeout(function () { saveTimer = null; persistUi(); }, 150);
+    rememberNoteScroll();
+    scheduleScrollSave();
   }, { passive: true });
 
   function timelineSlotsForEntry(entryId) {
@@ -5159,16 +5612,6 @@
     if (event.target.closest && event.target.closest('[data-del]')) { return; }
     openLogEntryDetail(event);
   });
-
-  el.logView.addEventListener('scroll', function () {
-    if (!el.logView.clientHeight) { return; }
-    state.ui.logScrollTop = Math.max(0, el.logView.scrollTop);
-    if (saveTimer) { window.clearTimeout(saveTimer); }
-    saveTimer = window.setTimeout(function () {
-      saveTimer = null;
-      persistUi();
-    }, 150);
-  }, { passive: true });
 
   function renderFocus() {
     renderFocusOptions();
@@ -5874,9 +6317,9 @@
       }
       var rewardClass = q.status === 'done' ? '' : ' quest-reward-pending';
       return '<li class="quest-item quest-' + q.status + (isHidden ? ' quest-hidden' : '') + '">' +
-        '<div class="quest-title quest-title-row"><span>' + escapeHtml(q.title) + ' <span class="quest-status">[' + statusLabel + ']</span>' +
-        (completionCount > 0 ? ' <span class="quest-completion-count">[已完成 ' + completionCount + ' 次]</span>' : '') + '</span>' +
-        '<span class="quest-reward quest-reward-inline' + rewardClass + '">' + reward + '</span></div>' +
+        '<div class="quest-title"><span>' + escapeHtml(q.title) + '</span> <span class="quest-status">[' + statusLabel + ']</span>' +
+        (completionCount > 0 ? ' <span class="quest-completion-count">[已完成 ' + completionCount + ' 次]</span>' : '') + '</div>' +
+        '<div class="quest-reward' + rewardClass + '">' + reward + '</div>' +
         '<div class="quest-actions">' + actions + '</div></li>';
   }
 
@@ -5920,16 +6363,6 @@
     if (unread > 0) { flashTab('notice'); }
   }
 
-  el.noticeView.addEventListener('scroll', function () {
-    if (!el.noticeView.clientHeight) { return; }
-    state.ui.noticeScrollTop = Math.max(0, el.noticeView.scrollTop);
-    if (saveTimer) { window.clearTimeout(saveTimer); }
-    saveTimer = window.setTimeout(function () {
-      saveTimer = null;
-      persistUi();
-    }, 150);
-  }, { passive: true });
-
   /* 不使用红点与数字角标：仅让对应标签高亮 1 秒作为提醒。 */
   var flashTimers = {};
   function flashTab(tab) {
@@ -5945,9 +6378,7 @@
 
   el.clearNotices.addEventListener('click', function () {
     openConfirmModal('确认清空全部提示记录？此操作不可撤销。', function () {
-      state.notifications = [];
-      state.noticeSeenCount = 0;
-      persist();
+      if (!commitChange(function () { state.notifications = []; state.noticeSeenCount = 0; })) { return; }
       renderNotifications();
     });
   });
@@ -6095,11 +6526,12 @@
   function fullRender() {
     applyActiveTabView(state.ui.activeTab);
     el.viewDate.value = state.viewDate;
-    el.attrWeight.value = state.host.weight;
-    el.attrEdu.value = state.host.education;
-    el.attrTalent.value = state.host.talent;
-    el.attrProperty.value = state.host.property;
-    el.attrStatus.value = state.host.status;
+    var hostInputs = Object.assign({}, state.host, state.ui.attributeDrafts);
+    el.attrWeight.value = hostInputs.weight;
+    el.attrEdu.value = hostInputs.education;
+    el.attrTalent.value = hostInputs.talent;
+    el.attrProperty.value = hostInputs.property;
+    el.attrStatus.value = hostInputs.status;
 
     refreshAll();
     applyEntryDefaults();
@@ -6107,6 +6539,7 @@
     restoreInteractionDrafts();
     renderNotifications();
     renderBackupStatus();
+    restoreScrollAreas();
   }
 
   /* ---------- 初始化 ---------- */
@@ -6129,12 +6562,13 @@
     debugStepEnd('init.syncMainQuestAvailability', stepStart);
 
     stepStart = debugStepStart();
-    setActiveTab(state.ui.activeTab || 'attr');
+    setActiveTab(state.ui.activeTab || 'attr', true);
     debugStepEnd('init.setActiveTab', stepStart);
 
     stepStart = debugStepStart();
     fullRender();
     debugStepEnd('init.fullRender', stepStart);
+    restoreDetailView();
 
     stepStart = debugStepStart();
     window.setTimeout(function () {
@@ -6159,11 +6593,11 @@
       }, 1600);
     } else {
       state.firstRun = false;
-      persist();
+      if (needsPrimaryRestore || !state.dataRevision) { persist(); }
       var total = rawMinutes(state.entries) / 60;
       if (state.entries.length) {
         toast('欢迎回来，宿主。已载入 ' + state.entries.length + ' 条时间记录，累计修行 ' +
-          total.toFixed(1) + ' h。', { level: 'SYSTEM' });
+          total.toFixed(1) + ' h。', { level: 'SYSTEM', transient: true });
       }
     }
     debugStepEnd('init.total', initStart, { activeTab: state.ui.activeTab });

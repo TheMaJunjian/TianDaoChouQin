@@ -82,6 +82,30 @@ test('legacy, unusable or untrusted descriptor fields never replace a disk read 
   assert.deepEqual(fallback.records[0].document.data.host, data.host, 'invalid local candidates fall back to actual valid documents');
 });
 
+test('reopening a preview reuses verified manifest documents and reads only new or changed paths', async t => {
+  const root = memoryDirectory(), data = state(300);
+  const { manifest } = await seed(root, data);
+  const first = await folder.readDirectory(root, null, null, data);
+  const digest = t.mock.method(globalThis.crypto.subtle, 'digest');
+  root.control.reads = 0;
+  const options = { previousRecords: first.records };
+  const same = await folder.readDirectory(root, null, null, data, options);
+  assert.equal(same.hashMatches, 303);
+  assert.equal(root.control.reads, 1);
+  assert.equal(digest.mock.callCount(), 0);
+  const last = manifest.documents.at(-1);
+  const version = root.children.get('版本').children.get('one');
+  const file = version.children.get('日期').children.get(last.name.slice(3));
+  file.contents = file.contents.replace('记录', '磁盘上的变更');
+  last.sha256 = hash(file.contents);
+  root.children.get(folder.manifestName).contents = JSON.stringify(manifest);
+  root.control.reads = 0;
+  const changed = await folder.readDirectory(root, null, null, data, options);
+  assert.equal(changed.hashMatches, 302);
+  assert.equal(root.control.reads, 2);
+  assert.equal(changed.records.at(-1).document.data.notes[0].text, '磁盘上的变更');
+});
+
 test('confirming a fully matched preview reuses its computed hashes and verifies every file on disk', async t => {
   const root = memoryDirectory(), data = state(30);
   const { manifest } = await seed(root, data);

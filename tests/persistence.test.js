@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const http = require('node:http');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
@@ -131,6 +132,7 @@ test('browser persistence and refresh recovery', { skip: !browserPath, timeout: 
         restoreWrites: () => run(() => window.restoreStorageWrites()),
         leave: () => navigate(url + '/fixture'),
         load: () => navigate(url + '/'),
+        openLocalFile: () => navigate(pathToFileURL(path.join(root, 'index.html')).href),
         state: () => run(key => {
           const saved = JSON.parse(localStorage.getItem(key));
           const ui = JSON.parse(localStorage.getItem(key + '.ui'));
@@ -298,6 +300,122 @@ test('browser persistence and refresh recovery', { skip: !browserPath, timeout: 
       await p.close();
     });
 
+    await t.test('refresh alone preserves the business revision, notification levels and untouched drafts', async () => {
+      const p = await page(fixture({ entries: [{ id: 'log', date: '2026-11-06', start: 90, end: 100, category: '阅读', activity: '读书' }],
+        notifications: [{ id: 'warning', level: 'WARN', text: '未获得权限', ts: 1, count: 1 }] }));
+      const before = await p.state();
+      await p.reload();
+      const after = await p.state();
+      assert.equal(after.dataRevision, before.dataRevision);
+      assert.deepEqual(after.notifications, before.notifications);
+      assert.equal(after.notifications[0].level, 'WARN');
+      assert.deepEqual(after.ui.formDrafts, {});
+      assert.equal(after.ui.entryDraft, null);
+      await p.click('[data-tab="notice"]');
+      await p.click('#clearNotices');
+      await p.reload();
+      assert.equal(await p.visible('confirmModal'), false);
+      assert.deepEqual((await p.state()).notifications, before.notifications);
+      await p.click('#clearNotices');
+      await p.click('#confirmAccept');
+      const cleared = await p.state();
+      await p.reload();
+      assert.equal((await p.state()).dataRevision, cleared.dataRevision);
+      assert.deepEqual((await p.state()).notifications, []);
+      await p.close();
+    });
+
+    await t.test('legacy IDs stabilize on first migration and an authorized debug tab reopens on refresh', async () => {
+      const base = await page();
+      const data = await base.state();
+      await base.close();
+      data.host.name = '马军健';
+      delete data.notes[0].id;
+      const p = await page(data);
+      const id = (await p.state()).notes[0].id;
+      assert.ok(id);
+      await p.click('[data-tab="debug"]');
+      await p.reload();
+      assert.equal((await p.state()).notes[0].id, id);
+      assert.equal(await p.run(() => document.querySelector('.tab-panel.active').dataset.tabPanel), 'debug');
+      await p.close();
+    });
+
+    await t.test('raw attributes, focus and hidden items survive refresh and failed writes', async () => {
+      const p = await page(fixture({ achievements: [{ id: 'medal', name: '练习', points: 1 }] }));
+      const fields = { attrEdu: ' 筑基 ', attrTalent: '记忆', attrProperty: '100', attrStatus: '修行中', attrWeight: '68.' };
+      for (const [id, value] of Object.entries(fields)) { await p.set(id, value); }
+      await p.run(() => document.getElementById('attrWeight').focus());
+      await p.reload();
+      for (const [id, value] of Object.entries(fields)) { assert.equal(await p.value(id), value, id); }
+      assert.equal((await p.state()).host.weight, '68');
+      await p.set('attrWeight', '68.45', 'change');
+      assert.equal(await p.value('attrWeight'), '68.5');
+      await p.set('focusCategory', '编程', 'change');
+      await p.click('[data-hide-skill="reading"]');
+      await p.click('[data-achievement-detail="medal"]');
+      await p.click('#detailAchievementToggle');
+      await p.reload();
+      assert.equal(await p.value('focusCategory'), '编程');
+      assert.deepEqual((await p.state()).hiddenSkills, ['reading']);
+      assert.deepEqual((await p.state()).hiddenAchievements, ['medal']);
+      await p.failWrites();
+      await p.click('[data-show-skill="reading"]');
+      await p.set('attrTalent', '待重试');
+      assert.equal((await p.state()).host.talent, '记忆');
+      await p.restoreWrites();
+      await p.reload();
+      assert.equal(await p.value('attrTalent'), '待重试');
+      assert.deepEqual((await p.state()).hiddenSkills, ['reading']);
+      await p.set('attrTalent', '待重试', 'change');
+      await p.click('[data-show-skill="reading"]');
+      await p.click('[data-achievement-detail="medal"]');
+      await p.click('#detailAchievementToggle');
+      await p.reload();
+      assert.deepEqual((await p.state()).hiddenSkills, []);
+      assert.deepEqual((await p.state()).hiddenAchievements, []);
+      assert.equal((await p.state()).host.talent, '待重试');
+      await p.close();
+    });
+
+    await t.test('read-only details reopen and a pasted import resumes as an editable draft', async () => {
+      const p = await page(fixture({ viewDate: '2026-11-06', entries: [{ id: 'log', date: '2026-11-06', start: 90, end: 100, category: '阅读', activity: '正在查看' }] }));
+      for (const [selector, title] of [['#attrSkillSummary', /技能列表/], ['#attrAchSummary', /成就列表/]]) {
+        await p.click(selector);
+        await p.reload();
+        assert.equal(await p.visible('detailModal'), true);
+        assert.match(await p.run(() => document.getElementById('detailTitle').textContent), title);
+        await p.click('#detailClose');
+      }
+      await p.click('[data-tab="timeline"]');
+      for (const [selector, content] of [['#logTrash', /回收站/], ['.slot[data-entry-id="log"]', /正在查看/], ['.slot[data-blank-index]', /尚未复写/], ['[data-note-second]', /备注 one/]]) {
+        await p.click(selector);
+        await p.reload();
+        assert.equal(await p.visible('detailModal'), true);
+        assert.match(await p.run(() => document.getElementById('detailBody').textContent), content);
+        await p.click('#detailClose');
+      }
+      await p.click('[data-tab="entry"]');
+      await p.set('backupFormat', 'file', 'change');
+      await p.click('#importBtn');
+      await p.click('[name="backupImportMode"][value="replace"]');
+      await p.set('importJsonInput', '{"待填写"');
+      await p.reload();
+      assert.equal(await p.value('importJsonInput'), '{"待填写"');
+      assert.equal(await p.run(() => document.querySelector('[name="backupImportMode"]:checked').value), 'replace');
+      const pasted = JSON.stringify(fixture({ notes: [] }));
+      await p.set('importJsonInput', pasted);
+      await p.click('#detailUploadImport');
+      assert.equal(await p.run(() => document.getElementById('detailTitle').textContent), '检查导入数据');
+      await p.reload();
+      assert.equal(await p.value('importJsonInput'), pasted);
+      assert.equal((await p.state()).notes.length, 3);
+      await p.click('#detailClose');
+      await p.reload();
+      assert.equal(await p.visible('detailModal'), false);
+      await p.close();
+    });
+
     await t.test('name and task-progress drafts resume without submitting rewards', async () => {
       const p = await page(fixture({ quests: { side: [{ id: 'quest', title: '练习', desc: '', status: 'accepted', rewardAttr: 1, rewardAchievement: 2 }] } }));
       await p.click('#hostName');
@@ -385,6 +503,23 @@ test('browser persistence and refresh recovery', { skip: !browserPath, timeout: 
       await p.close();
     });
 
+    await t.test('published and hidden side quests show rewards below their titles at desktop and mobile widths', async () => {
+      const p = await page(fixture({ quests: { side: [
+        { id: 'long-title', title: 'JavaScript'.repeat(9), status: 'done', hidden: true, completionCount: 2, rewardAttr: 3, rewardAchievement: 1 }
+      ] } }));
+      await p.click('[data-tab="quest"]');
+      for (const width of [1280, 320]) {
+        await p.send('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: width === 320 });
+        const rows = await p.run(() => Array.from(document.querySelectorAll('#tab-quest .quest-item'), item => {
+          const title = item.querySelector('.quest-title').getBoundingClientRect();
+          const reward = item.querySelector('.quest-reward').getBoundingClientRect();
+          return title.height > 0 && reward.height > 0 && title.bottom <= reward.top && item.scrollWidth <= item.clientWidth;
+        }));
+        assert.deepEqual(rows, [true, true], 'both task cards stack their title and reward at width ' + width);
+      }
+      await p.close();
+    });
+
     await t.test('side quest descriptions expand independently by keyboard and keep their state after refresh', async () => {
       const p = await page(fixture({ quests: { side: [
         { id: 'custom', title: '练字', desc: '第一行\n<临帖>', status: 'open', rewardAttr: 1, rewardAchievement: 1 }
@@ -451,8 +586,37 @@ test('browser persistence and refresh recovery', { skip: !browserPath, timeout: 
       await p.close();
     });
 
+    await t.test('mobile horizontal scrolling, regression positions and empty review dates survive immediate refresh', async () => {
+      const date = '2026-11-06';
+      const p = await page(fixture({ viewDate: date, noteCompletions: Array.from({ length: 40 }, (_, i) => ({
+        id: 'r' + i, skillId: 'reading', skillName: '阅读', hours: -1, completedAt: date + 'T05:00:00Z'
+      })) }));
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 700, deviceScaleFactor: 1, mobile: true });
+      await p.click('[data-tab="review"]');
+      await p.set('reviewPeriod', 'month', 'change');
+      await p.set('reviewAnchor', date, 'change');
+      await until(() => p.run(() => document.getElementById('reviewChart').children.length === 30));
+      const offsets = () => [document.getElementById('tabbar').scrollLeft, document.querySelector('.review-chart-scroll').scrollLeft];
+      await p.run(() => {
+        document.getElementById('tabbar').scrollLeft = 33;
+        document.querySelector('.review-chart-scroll').scrollLeft = 150;
+      });
+      const before = await p.run(offsets);
+      assert.ok(before.every(value => value > 0), JSON.stringify(before));
+      await p.reload();
+      assert.deepEqual(await p.run(offsets), before);
+      await p.set('reviewAnchor', '', 'change');
+      await p.reload();
+      assert.equal(await p.value('reviewAnchor'), '');
+      await p.click('[data-tab="timeline"]');
+      await p.run(() => { document.getElementById('regressionView').scrollTop = 120; });
+      await p.reload();
+      assert.equal(await p.run(() => document.getElementById('regressionView').scrollTop), 120);
+      await p.close();
+    });
+
     await t.test('note filters retain separate scroll positions after refresh and tab changes', async () => {
-      const data = fixture();
+      const data = fixture({ viewDate: '2026-11-06' });
       data.notes = Array.from({ length: 60 }, (_, index) => ({ id: 'scroll-' + index, text: '滚动备注 ' + index,
         date: '2026-11-06', createdAt: '2026-11-06T08:00:00Z', ...(index >= 30 ? { deletedAt: '2026-11-06T09:00:00Z' } : {}) }));
       const p = await page(data);
@@ -469,6 +633,78 @@ test('browser persistence and refresh recovery', { skip: !browserPath, timeout: 
       await p.reload();
       await p.click('[data-tab="timeline"]');
       assert.equal(await p.run(() => document.getElementById('noteView').scrollTop), 260);
+      await p.set('notePeriod', 'day', 'change');
+      assert.equal(await p.run(() => document.getElementById('noteView').scrollTop), 0);
+      await p.run(() => { const view = document.getElementById('noteView'); view.scrollTop = 80; view.dispatchEvent(new Event('scroll')); });
+      await p.reload();
+      assert.equal(await p.run(() => document.getElementById('noteView').scrollTop), 80);
+      await p.set('notePeriod', 'all', 'change');
+      assert.equal(await p.run(() => document.getElementById('noteView').scrollTop), 260);
+      await p.close();
+    });
+
+    await t.test('note periods filter by original date and limit copying and bulk deletion to the visible notes', async () => {
+      const note = (id, date) => ({ id, text: id, date, createdAt: date + 'T08:00:00Z' });
+      const deletedAt = '2025-02-03T10:00:00Z';
+      const p = await page(fixture({ viewDate: '2025-01-01', notes: [
+        note('jan-6', '2025-01-06'), note('dec-29', '2024-12-29'), note('jan-1', '2025-01-01'),
+        note('dec-30', '2024-12-30'), note('jan-5', '2025-01-05'), note('completed', '2024-12-31'),
+        { ...note('trashed-inside', '2025-01-02'), deletedAt }, { ...note('trashed-outside', '2025-02-01'), deletedAt }
+      ], noteCompletions: [{ id: 'completed', skillId: 'coding', skillName: '编程', hours: 2, completedAt: deletedAt }] }));
+      const shown = () => p.run(() => Array.from(document.querySelectorAll('#noteView [data-note-del]'), button => button.dataset.noteDel));
+      const label = id => p.run(id => document.getElementById(id).textContent, id);
+      await p.click('[data-tab="timeline"]');
+      assert.equal(await p.value('notePeriod'), 'all');
+      assert.deepEqual(await shown(), ['dec-29', 'dec-30', 'jan-1', 'jan-5', 'jan-6']);
+      await p.set('notePeriod', 'day', 'change');
+      assert.deepEqual(await shown(), ['jan-1']);
+      await p.click('#prevNotePeriod');
+      assert.deepEqual(await shown(), []);
+      await p.click('#nextNotePeriod');
+      await p.click('#notePeriod + .custom-select-trigger');
+      await p.click('#notePeriod-options [data-index="2"]');
+      const week = ['dec-30', 'jan-1', 'jan-5'];
+      assert.deepEqual(await shown(), week);
+      assert.equal(await label('noteCountLabel'), '未完成 · 3 条');
+      assert.equal(await label('noteRangeLabel'), '2024-12-30 至 2025-01-05');
+      await p.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 700, deviceScaleFactor: 1, mobile: true });
+      assert.equal(await p.run(() => {
+        const nav = document.getElementById('notePeriodNav');
+        return nav.scrollWidth <= nav.clientWidth && nav.getBoundingClientRect().right <= 320;
+      }), true);
+      await p.click('#nextNotePeriod');
+      assert.deepEqual(await shown(), ['jan-6']);
+      await p.click('#prevNotePeriod');
+      assert.equal(await p.value('viewDate'), '2024-12-30');
+      await p.set('notePeriod', 'month', 'change');
+      assert.deepEqual(await shown(), ['dec-29', 'dec-30']);
+      await p.click('#nextNotePeriod');
+      await p.reload();
+      assert.equal(await p.value('notePeriod'), 'month');
+      assert.equal(await label('noteRangeLabel'), '2025-01-01 至 2025-01-31');
+      assert.deepEqual(await shown(), ['jan-1', 'jan-5', 'jan-6']);
+
+      await p.set('notePeriod', 'week', 'change');
+      await p.set('noteFilter', 'completed', 'change');
+      assert.deepEqual(await shown(), ['completed']);
+      await p.set('noteFilter', 'pending', 'change');
+      await p.run(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+        writeText: async text => { window.copiedNotes = text; }
+      } }));
+      await p.click('#copyNotes');
+      assert.deepEqual(await p.run(() => window.copiedNotes.split('\n').map(line => line.split('] ')[1])), week);
+      await p.click('#clearNotes');
+      assert.match(await label('confirmMessage'), /2024-12-30 至 2025-01-05/);
+      await p.click('#confirmAccept');
+      assert.deepEqual(await shown(), []);
+      await p.set('noteFilter', 'trash', 'change');
+      assert.deepEqual(await shown(), ['dec-30', 'jan-1', 'trashed-inside', 'jan-5']);
+      await p.click('#clearNotes');
+      await p.click('#confirmAccept');
+      assert.deepEqual((await p.state()).notes.map(n => n.id).sort(), ['completed', 'dec-29', 'jan-6', 'trashed-outside']);
+      assert.equal((await p.state()).noteCompletions[0].hours, 2);
+      await p.set('viewDate', '2025-02-01', 'change');
+      assert.deepEqual(await shown(), ['trashed-outside']);
       await p.close();
     });
 
@@ -815,6 +1051,397 @@ test('browser persistence and refresh recovery', { skip: !browserPath, timeout: 
       }, memoryDirectory.toString());
     }
 
+    await t.test('a stalled manifest lookup can preview and commit using the root listing and reports each read stage', async () => {
+      const p = await page();
+      await folderSetup(p);
+      await p.click('[data-tab="entry"]');
+      await p.click('#exportData');
+      await until(async () => !await p.visible('detailModal'));
+      await p.set('activity', '清单读取恢复后写入的备注');
+      await p.click('#noteSubmit');
+      const before = await p.run(() => {
+        const directory = window.folderRoot.children.get('天道酬勤');
+        const list = directory.entries.bind(directory);
+        directory.entries = async function* () {
+          for (let i = 0; i < 70; i++) { yield ['other-' + i, { kind: 'file' }]; }
+          yield* list();
+        };
+        const originalLookup = directory.getFileHandle.bind(directory);
+        directory.getFileHandle = (name, options) => name === '备份清单.json' && !options?.create ?
+          new Promise(() => {}) : originalLookup(name, options);
+        const timer = window.setTimeout;
+        window.setTimeout = (fn, delay, ...args) => timer(fn, delay === 1500 ? 30 : delay, ...args);
+        const manifest = directory.children.get('备份清单.json');
+        const getFile = manifest.getFile.bind(manifest);
+        manifest.getFile = () => new Promise(resolve => {
+          manifest.getFile = getFile;
+          window.openManifest = async () => {
+            const file = await getFile();
+            resolve({ size: file.size, text: () => new Promise(read => { window.readManifestText = () => read(file.text()); }) });
+          };
+        });
+        return directory.control.writes;
+      });
+      await p.click('#updateFolder');
+      await until(() => p.run(() => !!window.openManifest));
+      assert.match(await p.run(() => document.getElementById('folderOperationStatus').textContent), /已找到备份清单，正在打开文件/);
+      await p.run(() => window.openManifest());
+      await until(() => p.run(() => !!window.readManifestText));
+      assert.match(await p.run(() => document.getElementById('folderOperationStatus').textContent), /读取备份清单正文（\d+ 字节）/);
+      await p.run(() => window.readManifestText());
+      await until(() => p.run(() => !!document.getElementById('folderUpdateSummary')));
+      assert.equal(await p.run(() => window.folderRoot.control.writes), before);
+      await p.click('#detailFolderAction');
+      await until(async () => !await p.visible('detailModal'));
+      const inBackup = await p.run(async () => {
+        const snapshot = await TianDaoFolder.readDirectory(window.folderRoot.children.get('天道酬勤'));
+        return snapshot.records.some(record => record.document?.data.notes?.some(note => note.text === '清单读取恢复后写入的备注'));
+      });
+      assert.equal(inBackup, true);
+      await p.close();
+    });
+
+    await t.test('a recorded folder address survives reload and is tied to directory identity across same-name selections', async () => {
+      const p = await page();
+      await p.click('[data-tab="entry"]');
+      await p.run(async data => {
+        const parent = await navigator.storage.getDirectory();
+        for (const name of ['A', 'B']) {
+          const sub = await parent.getDirectoryHandle(name, { create: true });
+          const target = await sub.getDirectoryHandle('天道酬勤', { create: true });
+          await TianDaoFolder.writeDirectory(target, data, 'first');
+          window[name] = target;
+        }
+        window.showDirectoryPicker = async () => window.A;
+      }, await p.state());
+      await p.click('#changeImportFolderPath');
+      await until(() => p.run(() => !!document.querySelector('[data-folder-document]')));
+      await p.click('#detailClose');
+      await p.click('#viewImportFolderPath');
+      assert.equal(await p.value('savedFolderAddress'), '');
+      const address = 'D:\\A\\天道酬勤';
+      await p.set('savedFolderAddress', address);
+      await until(() => p.run(() => document.getElementById('folderAddressStatus').textContent.includes('已记录')));
+      await p.click('#detailClose');
+      await p.click('#updateFolder');
+      await until(() => p.run(() => !!document.getElementById('folderUpdateSummary')));
+      assert.ok((await p.run(() => document.getElementById('detailBody').textContent)).includes(address));
+      await p.click('#detailClose');
+      await p.click('#viewFolderPath');
+      await p.run(() => {
+        window.picked = window.B;
+        window.showDirectoryPicker = async options => {
+          window.startedAtLast = await options.startIn.isSameEntry(window.A) && options.mode === 'read';
+          return window.picked;
+        };
+      });
+      await p.click('#locateSavedFolder');
+      await until(() => p.run(() => document.getElementById('folderIdentityStatus').textContent.includes('不同')));
+      assert.equal(await p.run(() => window.startedAtLast && document.getElementById('savedFolderAddress').disabled), true);
+      assert.ok((await p.run(() => document.getElementById('folderUpdateLocation').textContent)).includes(address));
+      await p.run(() => { window.picked = window.A; });
+      await p.click('#locateSavedFolder');
+      await until(() => p.run(() => document.getElementById('folderIdentityStatus').textContent.includes('同一目录')));
+      assert.equal(await p.run(() => document.getElementById('savedFolderAddress').disabled), false);
+      await p.reload();
+      await until(() => p.run(address => document.getElementById('folderUpdateLocation').textContent.includes(address + '（手动记录）'), address));
+      await p.run(() => {
+        const original = FileSystemDirectoryHandle.prototype.getFileHandle;
+        FileSystemDirectoryHandle.prototype.getFileHandle = function (name, options) {
+          FileSystemDirectoryHandle.prototype.getFileHandle = original;
+          return new Promise(resolve => { window.resumeManifest = () => resolve(original.call(this, name, options)); });
+        };
+      });
+      await p.click('#updateFolder');
+      await until(() => p.run(() => !!window.resumeManifest));
+      await p.click('#folderShowLast');
+      await p.run(() => window.resumeManifest());
+      assert.equal(await p.value('savedFolderAddress'), address);
+      await p.click('#detailClose');
+      await p.run(() => {
+        window.showDirectoryPicker = async () => (await (await navigator.storage.getDirectory()).getDirectoryHandle('B')).getDirectoryHandle('天道酬勤');
+      });
+      await p.click('#changeFolderPath');
+      await until(async () => !await p.visible('detailModal'));
+      await p.reload();
+      await until(() => p.visible('viewFolderPath'));
+      await p.click('#viewFolderPath');
+      assert.equal(await p.value('savedFolderAddress'), '');
+      assert.equal(await p.run(() => document.getElementById('folderUpdateLocation').textContent), '更新位置：天道酬勤');
+      assert.ok((await p.run(() => document.getElementById('folderImportLocation').textContent)).includes(address));
+      await p.close();
+    });
+
+    await t.test('a local index.html can reconnect a stalled remembered handle by dropping a real external folder', async t => {
+      const p = await page();
+      // Chrome can restrict external handles under Windows AppData, including os.tmpdir().
+      const temporary = fs.mkdtempSync(path.join(root, '.tiandao-drop-'));
+      const directory = path.join(temporary, '天道酬勤');
+      t.after(() => {
+        assert.equal(path.dirname(temporary), root);
+        assert.ok(path.basename(temporary).startsWith('.tiandao-drop-'));
+        fs.rmSync(temporary, { recursive: true, force: true, maxRetries: 3 });
+      });
+      const backup = require('../folder-backup.js').packageFiles(await p.state(), 'initial');
+      for (const [name, content] of backup.files) {
+        const file = path.join(directory, name);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, content, 'utf8');
+      }
+      async function drop(x, y) {
+        for (const type of ['dragEnter', 'dragOver', 'drop']) {
+          await p.send('Input.dispatchDragEvent', { type, x, y, data: { items: [], files: [directory], dragOperationsMask: 1 } });
+        }
+      }
+      await p.openLocalFile();
+      await p.run(() => {
+        document.addEventListener('dragover', event => event.preventDefault());
+        document.addEventListener('drop', async event => {
+          event.preventDefault();
+          const handle = await event.dataTransfer.items[0].getAsFileSystemHandle();
+          const locations = TianDaoBackupLocations.create(() => indexedDB);
+          await locations.ready;
+          window.storedFolder = await locations.remember('update-folder', handle);
+        }, { once: true });
+      });
+      await drop(100, 100);
+      await until(() => p.run(() => window.storedFolder));
+      await p.reload();
+      await p.click('[data-tab="entry"]');
+      await until(() => p.visible('viewFolderPath'));
+      await p.run(() => {
+        const lookup = FileSystemDirectoryHandle.prototype.getFileHandle;
+        const entries = FileSystemDirectoryHandle.prototype.entries;
+        let stalled;
+        FileSystemDirectoryHandle.prototype.getFileHandle = function (name, options) {
+          if (!stalled && name === '备份清单.json') {
+            stalled = this;
+            return new Promise((resolve, reject) => {
+              window.releaseOldLookup = () => lookup.call(this, name, options).then(resolve, reject);
+            });
+          }
+          return lookup.call(this, name, options);
+        };
+        FileSystemDirectoryHandle.prototype.entries = async function* () {
+          if (this === stalled) { await new Promise(() => {}); }
+          yield* entries.call(this);
+        };
+        window.showDirectoryPicker = () => { throw new Error('Unexpected additional picker'); };
+      });
+      await p.click('#updateFolder');
+      await until(() => p.run(() => !!window.releaseOldLookup));
+      const { x, y } = await p.run(() => {
+        const zone = document.getElementById('folderDrop');
+        zone.scrollIntoView({ block: 'center' });
+        const bounds = zone.getBoundingClientRect();
+        return { x: bounds.left + bounds.width / 2, y: bounds.top + bounds.height / 2 };
+      });
+      await drop(x, y);
+      await until(() => p.run(() => !!document.getElementById('folderUpdateSummary')));
+      await p.run(() => window.releaseOldLookup());
+      assert.equal(await p.run(() => !!document.getElementById('folderUpdateSummary')), true);
+      assert.equal(fs.readFileSync(path.join(directory, '备份清单.json'), 'utf8'), backup.files.get('备份清单.json'));
+      assert.deepEqual(fs.readdirSync(path.join(directory, '版本')), ['initial']);
+      await p.close();
+    });
+
+    await t.test('closing a stalled update check permits an immediate retry and ignores the late read', async () => {
+      const p = await page();
+      await folderSetup(p);
+      await p.click('[data-tab="entry"]');
+      await p.click('#exportData');
+      await until(async () => !await p.visible('detailModal'));
+      await p.run(() => {
+        const root = window.folderRoot.children.get('天道酬勤');
+        const open = root.getFileHandle.bind(root);
+        root.getFileHandle = (name, options) => {
+          root.getFileHandle = open;
+          return new Promise(resolve => { window.finishSlowRead = () => resolve(open(name, options)); });
+        };
+      });
+      await p.click('#updateFolder');
+      await until(() => p.run(() => !!window.finishSlowRead));
+      assert.match(await p.run(() => document.getElementById('folderOperationStatus').textContent), /备份清单/);
+      await p.click('#detailClose');
+      await p.click('#updateFolder');
+      await until(() => p.run(() => !!document.getElementById('folderUpdateSummary')));
+      await p.run(() => window.finishSlowRead());
+      assert.equal(await p.run(() => document.getElementById('detailTitle').textContent), '检查文件夹更新');
+      await p.close();
+    });
+
+    await t.test('an unresponsive folder offers retry after idle timeout, and a missing remembered manifest skips enumeration', async () => {
+      const p = await page();
+      await folderSetup(p);
+      await p.click('[data-tab="entry"]');
+      await p.click('#exportData');
+      await until(async () => !await p.visible('detailModal'));
+      await p.run(() => {
+        const timer = window.setTimeout;
+        window.setTimeout = (callback, delay, ...args) => timer(callback, delay === 30000 ? 100 : delay, ...args);
+        const root = window.folderRoot.children.get('天道酬勤');
+        const open = root.getFileHandle;
+        root.getFileHandle = (...args) => {
+          root.getFileHandle = open;
+          return new Promise(resolve => { window.releaseFolderRead = () => resolve(open(...args)); });
+        };
+      });
+      await p.click('#updateFolder');
+      await until(() => p.run(() => !!document.getElementById('folderReadRetry')));
+      assert.match(await p.run(() => document.getElementById('detailBody').textContent), /30 秒.*备份清单/);
+      await p.click('#folderReadRetry');
+      await until(() => p.run(() => !!document.getElementById('folderUpdateSummary')));
+      await p.run(() => window.releaseFolderRead());
+      await p.click('#detailClose');
+      await p.run(() => {
+        const root = window.folderRoot.children.get('天道酬勤');
+        const open = root.getFileHandle;
+        let allowed = false;
+        root.getFileHandle = (...args) => {
+          if (!allowed) { throw new DOMException('Reading requires permission', 'NotAllowedError'); }
+          return open(...args);
+        };
+        root.requestPermission = () => new Promise(resolve => {
+          window.grantFolder = () => { allowed = true; resolve('granted'); };
+        });
+      });
+      await p.click('#updateFolder');
+      await until(() => p.run(() => !!document.getElementById('folderGrantRead')));
+      await p.click('#folderGrantRead');
+      await until(() => p.run(() => !!window.grantFolder));
+      await pause(180);
+      assert.match(await p.run(() => document.getElementById('folderOperationStatus').textContent), /允许读取/);
+      await p.run(() => window.grantFolder());
+      await until(() => p.run(() => !!document.getElementById('folderUpdateSummary')));
+      await p.click('#detailClose');
+      await p.run(() => {
+        const root = window.folderRoot.children.get('天道酬勤');
+        root.children.delete('备份清单.json');
+        window.scanCount = 0;
+        root.entries = async function* () { window.scanCount++; yield* root.children; };
+      });
+      await p.click('#updateFolder');
+      await until(async () => !await p.visible('detailModal'));
+      assert.equal(await p.run(() => window.scanCount), 0);
+      assert.match((await p.state()).notifications.at(-1).text, /备份清单.*更改路径/);
+      await p.close();
+    });
+
+    await t.test('a stalled permission query cannot block a 300-day native folder preview or read-only verification after reload', async t => {
+      const p = await page(fixture({ notes: Array.from({ length: 300 }, (_, index) => {
+        const date = new Date(Date.UTC(2025, 0, index + 1)).toISOString().slice(0, 10);
+        return { id: 'day-' + index, date, createdAt: date + 'T08:00:00Z', text: '当天的笔记' };
+      }) }));
+      await p.click('[data-tab="entry"]');
+      await p.run(() => { window.showDirectoryPicker = () => navigator.storage.getDirectory(); });
+      await p.click('#exportData');
+      await until(() => p.run(() => document.getElementById('folderUpdateLocation').textContent.includes('天道酬勤')));
+      await until(async () => !await p.visible('detailModal'));
+      await p.reload();
+      await until(() => p.run(() => document.getElementById('folderUpdateLocation').textContent.includes('天道酬勤')));
+      await p.run(() => {
+        window.permissionCalls = [];
+        window.showDirectoryPicker = async () => { throw new Error('Unexpected picker'); };
+        for (const method of ['queryPermission', 'requestPermission']) {
+          FileSystemHandle.prototype[method] = () => { window.permissionCalls.push(method); return new Promise(() => {}); };
+        }
+      });
+      async function measure() {
+        return p.run(async () => {
+          const initial = performance.now();
+          const original = FileSystemFileHandle.prototype.getFile;
+          const files = [];
+          FileSystemFileHandle.prototype.getFile = function () { files.push(this.name); return original.call(this); };
+          try {
+            await new Promise(resolve => {
+              const observer = new MutationObserver(() => {
+                if (document.getElementById('folderUpdateSummary')) { observer.disconnect(); resolve(); }
+              });
+              observer.observe(document.getElementById('detailBody'), { childList: true, subtree: true });
+              document.getElementById('updateFolder').click();
+            });
+            return { files, milliseconds: Math.round(performance.now() - initial) };
+          } finally { FileSystemFileHandle.prototype.getFile = original; }
+        });
+      }
+      const first = await measure();
+      await p.click('#detailClose');
+      const repeat = await measure();
+      t.diagnostic(JSON.stringify({ first, repeat }));
+      assert.deepEqual(first.files, ['备份清单.json']);
+      assert.deepEqual(repeat.files, first.files);
+      await p.click('#detailFolderAction');
+      await until(async () => !await p.visible('detailModal'));
+      assert.deepEqual(await p.run(() => window.permissionCalls), []);
+      await p.close();
+    });
+
+    await t.test('a stalled read-only verification can retry without writing or accepting its late result', async () => {
+      const p = await page();
+      await folderSetup(p);
+      await p.click('[data-tab="entry"]');
+      await p.click('#exportData');
+      await until(async () => !await p.visible('detailModal'));
+      await p.click('#updateFolder');
+      await until(() => p.run(() => document.getElementById('detailFolderAction').textContent === '核验磁盘内容'));
+      const writes = await p.run(() => {
+        const root = window.folderRoot.children.get('天道酬勤');
+        const version = root.children.get('版本').children.values().next().value;
+        const file = version.children.get('属性.json'), getFile = file.getFile;
+        file.getFile = function () {
+          file.getFile = getFile;
+          return new Promise(resolve => { window.releaseVerification = () => resolve(getFile.call(file)); });
+        };
+        const timer = window.setTimeout;
+        window.setTimeout = (callback, delay, ...args) => timer(callback, delay === 30000 ? 200 : delay, ...args);
+        return root.control.writes;
+      });
+      await p.click('#detailFolderAction');
+      await until(() => p.run(() => !!window.releaseVerification));
+      await until(() => p.run(() => !!document.getElementById('folderReadRetry')));
+      await p.click('#folderReadRetry');
+      await until(() => p.run(() => !!document.getElementById('folderUpdateSummary')));
+      const savedStatus = await p.run(key => localStorage.getItem(key + '.backup-status'), storageKey);
+      await p.run(() => window.releaseVerification());
+      assert.equal(await p.visible('detailModal'), true);
+      assert.equal(await p.run(key => localStorage.getItem(key + '.backup-status'), storageKey), savedStatus);
+      await p.click('#detailFolderAction');
+      await until(async () => !await p.visible('detailModal'));
+      assert.equal(await p.run(() => window.folderRoot.control.writes), writes);
+      await p.close();
+    });
+
+    await t.test('an update clicked while locations are loading prefers the saved update directory', async () => {
+      const p = await page();
+      await p.click('[data-tab="entry"]');
+      await p.run(async data => {
+        const parent = await navigator.storage.getDirectory();
+        const locations = TianDaoBackupLocations.create(() => indexedDB);
+        await locations.ready;
+        for (const [key, name] of [['import-folder', '导入目录'], ['update-folder', '更新目录']]) {
+          const folder = await parent.getDirectoryHandle(name, { create: true });
+          await TianDaoFolder.writeDirectory(folder, data, 'first');
+          await locations.remember(key, folder);
+        }
+      }, await p.state());
+      function clickBeforeUpdateHandleLoads() {
+        const get = IDBObjectStore.prototype.get;
+        IDBObjectStore.prototype.get = function (key) {
+          const request = get.call(this, key);
+          if (this.name === 'handles' && key === 'update-folder') {
+            IDBObjectStore.prototype.get = get;
+            request.addEventListener('success', () => document.getElementById('updateFolder').click(), { once: true });
+          }
+          return request;
+        };
+      }
+      await p.send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + clickBeforeUpdateHandleLoads.toString() + ')()' });
+      await p.reload();
+      await until(() => p.run(() => !!document.getElementById('folderUpdateSummary')));
+      assert.match(await p.run(() => document.getElementById('detailBody').textContent), /文件夹：更新目录/);
+      await p.close();
+    });
+
     await t.test('folder is the default and export, import and update locations survive reload independently', async () => {
       const p = await page();
       assert.equal(await p.value('backupFormat'), 'folder');
@@ -846,7 +1473,11 @@ test('browser persistence and refresh recovery', { skip: !browserPath, timeout: 
       assert.equal(await p.visible('folderPathControl'), false);
       assert.equal(await p.visible('folderImportPathControl'), false);
       await p.reload();
-      assert.equal(await p.value('backupFormat'), 'folder');
+      assert.equal(await p.value('backupFormat'), 'file', 'refresh keeps this tab’s backup format');
+      const freshTab = await p.newTab();
+      assert.equal(await freshTab.value('backupFormat'), 'folder', 'a new tab starts with folders');
+      await freshTab.close();
+      await p.set('backupFormat', 'folder', 'change');
       await until(() => p.run(() => document.getElementById('folderImportLocation').textContent === '导入位置：另一个导入目录'));
       await p.run(() => {
         window.locationCalls = [];
@@ -874,11 +1505,11 @@ test('browser persistence and refresh recovery', { skip: !browserPath, timeout: 
         const parent = await (await navigator.storage.getDirectory()).getDirectoryHandle('导出位置');
         const versions = await (await parent.getDirectoryHandle('天道酬勤')).getDirectoryHandle('版本');
         let count = 0; for await (const name of versions.keys()) { count++; } return count;
-      }), 2);
+      }), 1, 'refreshing an unchanged account does not create a backup version');
       await p.click('#changeFolderPath');
       await until(async () => !await p.visible('detailModal'));
       assert.deepEqual(await p.run(() => window.locationCalls.at(-1)),
-        { id: 'tiandao-update-folder', name: exportedName, mode: 'readwrite', kind: 'directory' });
+        { id: 'tiandao-update-folder', name: exportedName, mode: 'read', kind: 'directory' });
       assert.equal(await p.run(() => document.getElementById('folderUpdateLocation').textContent), '更新位置：' + exportedName);
       assert.equal((await p.state()).entries.length, data.entries.length, 'remembering or cancelling does not import');
       await p.close();
@@ -944,16 +1575,25 @@ test('browser persistence and refresh recovery', { skip: !browserPath, timeout: 
       await until(() => p.run(() => !!document.querySelector('[data-folder-document]')));
       await p.click('#detailClose');
       await p.run(() => {
-        window.permission = 'prompt'; window.permissionReply = 'denied'; window.permissionRequests = 0; window.pickerCalls = 0;
+        window.readAllowed = false; window.permissionReply = 'denied'; window.permissionRequests = 0; window.pickerCalls = 0;
         window.folderRoot.control.writes = 0;
-        window.folderRoot.queryPermission = async options => { window.queryMode = options.mode; return window.permission; };
-        window.folderRoot.requestPermission = async options => { window.permissionRequests++; window.requestMode = options.mode; return window.permissionReply; };
+        const open = window.folderRoot.getFileHandle;
+        window.folderRoot.getFileHandle = (...args) => {
+          if (!window.readAllowed) { throw new DOMException('Read denied', 'NotAllowedError'); }
+          return open(...args);
+        };
+        window.folderRoot.queryPermission = () => new Promise(() => {});
+        window.folderRoot.requestPermission = async options => {
+          window.permissionRequests++; window.requestMode = options.mode;
+          window.readAllowed = window.permissionReply === 'granted';
+          return window.permissionReply;
+        };
         window.showDirectoryPicker = async () => { window.pickerCalls++; throw new Error('Unexpected picker'); };
       });
       await p.click('#importBtn');
       await until(async () => !await p.visible('detailModal'));
       assert.equal(await p.run(() => window.permissionRequests), 1);
-      assert.deepEqual(await p.run(() => [window.queryMode, window.requestMode]), ['read', 'read']);
+      assert.equal(await p.run(() => window.requestMode), 'read');
       assert.deepEqual((await p.state()).notes, original.notes);
       await p.run(() => { window.permissionReply = 'granted'; });
       await p.click('#importBtn');
@@ -962,7 +1602,6 @@ test('browser persistence and refresh recovery', { skip: !browserPath, timeout: 
       assert.deepEqual((await p.state()).notes, original.notes);
       await p.click('#detailClose');
       await p.run(() => {
-        window.permission = 'granted';
         window.folderRoot.getFileHandle = async () => { throw new DOMException('Missing directory', 'NotFoundError'); };
       });
       await p.click('#importBtn');
@@ -1016,39 +1655,117 @@ test('browser persistence and refresh recovery', { skip: !browserPath, timeout: 
       await p.close();
     });
 
-    await t.test('remembered update paths request expired permission without opening a picker or writing on denial', async () => {
+    await t.test('expired reads and confirmed writes request their own permissions and denial leaves the backup intact', async () => {
       const p = await page(); await folderSetup(p);
       await p.click('[data-tab="entry"]'); await p.click('#exportData');
       await until(() => p.run(key => !!JSON.parse(localStorage.getItem(key + '.backup-status'))?.lastSavedAt, storageKey));
       await p.run(async () => {
         window.targetFolder = Array.from(window.folderRoot.children.values())[0];
         window.beforePermission = (await TianDaoFolder.readDirectory(window.targetFolder)).raw;
-        window.permission = 'prompt'; window.permissionReply = 'denied'; window.permissionRequests = 0; window.pickerCalls = 0;
-        window.targetFolder.queryPermission = async options => { window.permissionMode = options.mode; return window.permission; };
-        window.targetFolder.requestPermission = async () => { window.permissionRequests++; return window.permissionReply; };
+        window.readAllowed = false; window.readReply = 'denied'; window.writeReply = 'denied';
+        window.permissionRequests = []; window.pickerCalls = 0;
+        const open = window.targetFolder.getFileHandle;
+        window.targetFolder.getFileHandle = (...args) => {
+          if (!window.readAllowed) { throw new DOMException('Read denied', 'NotAllowedError'); }
+          return open(...args);
+        };
+        window.targetFolder.queryPermission = () => new Promise(() => {});
+        window.targetFolder.requestPermission = async ({ mode }) => {
+          window.permissionRequests.push(mode);
+          if (mode === 'read') { window.readAllowed = window.readReply === 'granted'; return window.readReply; }
+          return window.writeReply;
+        };
         window.showDirectoryPicker = async () => { window.pickerCalls++; throw new Error('Unexpected picker'); };
       });
       await p.click('#updateFolder');
-      await until(async () => !await p.visible('detailModal'));
-      assert.equal(await p.run(() => window.permissionRequests), 1);
-      assert.equal(await p.run(() => window.permissionMode), 'readwrite');
-      assert.equal(await p.run(async () => (await TianDaoFolder.readDirectory(window.targetFolder)).raw === window.beforePermission), true);
-      await p.run(() => { window.permissionReply = 'granted'; });
-      await p.click('#updateFolder');
-      await until(() => p.run(() => document.getElementById('detailTitle').textContent === '检查文件夹更新'));
+      await until(() => p.run(() => !!document.getElementById('folderGrantRead')));
+      await p.click('#folderGrantRead');
+      await until(() => p.run(() => document.getElementById('folderOperationStatus').textContent.includes('尚未获得读取权限')));
+      assert.deepEqual(await p.run(() => window.permissionRequests), ['read']);
+      assert.equal(await p.run(() => window.targetFolder.children.get('备份清单.json').contents === window.beforePermission), true);
+      await p.run(() => { window.readReply = 'granted'; });
+      await p.click('#folderGrantRead');
+      await until(() => p.run(() => !!document.getElementById('folderUpdateSummary')));
       await p.click('#detailFolderAction');
       await until(async () => !await p.visible('detailModal'));
-      assert.equal(await p.run(() => window.permissionRequests), 2);
-      assert.equal(await p.run(() => window.pickerCalls), 0);
+      assert.deepEqual(await p.run(() => window.permissionRequests), ['read', 'read'], 'unchanged verification needs only read permission');
+      await p.set('activity', '授权写入后的新备注');
+      await p.click('#noteSubmit');
+      const beforeWrites = await p.run(() => window.targetFolder.control.writes);
+      await p.click('#updateFolder');
+      await until(() => p.run(() => !!document.getElementById('folderUpdateSummary')));
+      assert.deepEqual(await p.run(() => window.permissionRequests), ['read', 'read']);
+      await p.click('#detailFolderAction');
+      await until(() => p.run(() => document.getElementById('folderOperationStatus').textContent.includes('尚未获得写入权限')));
+      assert.equal(await p.run(() => window.targetFolder.control.writes), beforeWrites);
+      assert.equal(await p.run(() => window.targetFolder.children.get('备份清单.json').contents === window.beforePermission), true);
+      await p.run(() => { window.writeReply = 'granted'; });
+      await p.click('#folderGrantWrite');
+      await until(async () => !await p.visible('detailModal'));
+      assert.ok(await p.run(() => window.targetFolder.control.writes) > beforeWrites);
+      const requests = ['read', 'read', 'readwrite', 'readwrite'];
+      assert.deepEqual(await p.run(() => window.permissionRequests), requests);
       await p.run(() => {
-        window.permission = 'granted';
         window.targetFolder.getFileHandle = async () => { throw new DOMException('Missing directory', 'NotFoundError'); };
       });
       await p.click('#updateFolder');
       await until(async () => !await p.visible('detailModal'));
-      assert.equal(await p.run(() => window.permissionRequests), 2);
+      assert.deepEqual(await p.run(() => window.permissionRequests), requests, 'missing files do not trigger permission prompts');
       assert.equal(await p.run(() => window.pickerCalls), 0, 'missing remembered folders never silently open a picker');
       assert.equal(await p.run(() => document.getElementById('folderUpdateLocation').textContent), '更新位置：天道酬勤');
+      await p.close();
+    });
+
+    await t.test('reselecting during an unanswered write prompt previews the fresh handle and ignores the late grant', async () => {
+      const p = await page(); await folderSetup(p);
+      await p.click('[data-tab="entry"]'); await p.click('#exportData');
+      await until(async () => !await p.visible('detailModal'));
+      await p.run(async data => {
+        window.oldDirectory = window.folderRoot.children.get('天道酬勤');
+        window.selectedAgain = window.makeTestDirectory('重新选择的目录');
+        await TianDaoFolder.writeDirectory(window.selectedAgain, data, 'original');
+        window.showDirectoryPicker = async options => { window.freshOptions = options; return window.selectedAgain; };
+        window.oldDirectory.requestPermission = () => new Promise(resolve => { window.finishGrant = () => resolve('granted'); });
+      }, await p.state());
+      await p.set('activity', '确认时才申请写入的备注');
+      await p.click('#noteSubmit'); await p.click('#updateFolder');
+      await until(() => p.run(() => !!document.getElementById('folderUpdateSummary')));
+      const counts = () => [window.oldDirectory.control.writes, window.selectedAgain.control.writes];
+      const before = await p.run(counts);
+      await p.click('#detailFolderAction');
+      await until(() => p.run(() => !!window.finishGrant));
+      await p.click('#folderChooseAgain');
+      await until(() => p.run(() => !!document.getElementById('folderUpdateSummary')));
+      assert.deepEqual(await p.run(() => window.freshOptions), { id: 'tiandao-update-folder', mode: 'read' });
+      await p.run(() => window.finishGrant());
+      assert.match(await p.run(() => document.getElementById('detailBody').textContent), /重新选择的目录/);
+      assert.deepEqual(await p.run(counts), before);
+      await p.close();
+    });
+
+    await t.test('a data change during write authorization requires another review before writing', async () => {
+      const p = await page(); await folderSetup(p);
+      await p.click('[data-tab="entry"]'); await p.click('#exportData');
+      await until(async () => !await p.visible('detailModal'));
+      await p.run(() => {
+        const root = window.folderRoot.children.get('天道酬勤');
+        root.requestPermission = () => new Promise(resolve => { window.grantWrite = () => resolve('granted'); });
+      });
+      await p.set('activity', '已进入预览的备注');
+      await p.click('#noteSubmit'); await p.click('#updateFolder');
+      await until(() => p.run(() => !!document.getElementById('folderUpdateSummary')));
+      const writes = await p.run(() => window.folderRoot.control.writes);
+      await p.click('#detailFolderAction');
+      await until(() => p.run(() => !!window.grantWrite));
+      await p.run(key => {
+        const data = JSON.parse(localStorage.getItem(key));
+        data.notes.push({ ...data.notes[0], id: 'during-prompt', text: '授权期间新增的备注' });
+        localStorage.setItem(key, JSON.stringify(data));
+        window.grantWrite();
+      }, storageKey);
+      await until(() => p.run(() => !!document.getElementById('folderUpdateSummary')));
+      assert.match(await p.run(() => document.getElementById('detailBody').textContent), /授权时.*已变化/);
+      assert.equal(await p.run(() => window.folderRoot.control.writes), writes);
       await p.close();
     });
 

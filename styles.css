@@ -3,9 +3,12 @@
 .backup-preference { display: flex; align-items: center; gap: 8px; font-size: 13px; margin: 12px 0; }
 .backup-preference input { width: auto; }
 .backup-format { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 12px; margin: 14px 0; font-size: 13px; color: var(--muted); }
-.backup-path-control { display: flex; align-items: center; gap: 8px; margin: 12px 0; }
-.backup-path-control p { flex: 1; min-width: 0; margin: 0; }
+.backup-path-control { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; }
+.backup-path-control p { flex: 1 1 110px; min-width: 0; margin: 0; }
 .backup-path-control .btn { flex-shrink: 0; padding: 6px 10px; font-size: 12px; }
+.folder-address-field { display: grid; gap: 6px; margin-top: 14px; font-size: 13px; }
+.folder-drop { padding: 12px; margin: 12px 0; border: 1px dashed var(--line); border-radius: 6px; color: var(--muted); font-size: 13px; }
+.folder-drop.dragging { border-color: var(--cyan); color: var(--cyan); }
 .backup-reminder, .backup-download { padding: 12px; margin: 12px 0; border: 1px solid var(--line); border-radius: 6px; }
 .backup-reminder { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .backup-reminder > span { flex: 1 1 200px; color: var(--gold); font-size: 13px; }
@@ -249,7 +252,7 @@ body.polish-4 .card {
 
 .tab-panel {
   display: none;
-  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
   gap: 16px;
   max-width: 1200px;
   margin: 0 auto;
@@ -820,13 +823,10 @@ input:focus, select:focus, textarea:focus {
 .ach-desc { flex: 1 1 auto; min-width: 0; color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hidden-achievement-item { border-color: var(--line); background: rgba(111, 142, 160, 0.06); }
 
-.quest-title { color: var(--cyan); font-size: 13px; }
-.quest-title-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.quest-title-row > span:first-child { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
+.quest-title { color: var(--cyan); font-size: 13px; overflow-wrap: anywhere; }
 .quest-status, .quest-completion-count { color: var(--muted); font-size: 11px; }
 .quest-desc { flex: 0 0 100%; min-width: 0; color: var(--muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap; }
-.quest-reward { color: var(--green); font-size: 11px; }
-.quest-reward-inline { flex: 0 0 auto; margin-left: auto; text-align: right; white-space: nowrap; }
+.quest-reward { margin-top: 4px; color: var(--green); font-size: 11px; overflow-wrap: anywhere; }
 .quest-reward-pending { color: var(--muted); }
 .quest-actions { margin-top: 6px; display: flex; gap: 8px; flex-wrap: wrap; }
 .quest-progress { color: var(--text); font-size: 13px; margin-bottom: 6px; }
@@ -1228,8 +1228,11 @@ input:focus, select:focus, textarea:focus {
 .note-entry-head > .ts { min-width: 0; white-space: nowrap; font-size: clamp(10px, 2.8vw, 12.5px); }
 .note-edit-trigger { cursor: pointer; outline: none; border-radius: 2px; }
 .note-edit-trigger:hover, .note-edit-trigger:focus-within { background: rgba(79, 227, 255, 0.06); outline: 1px solid var(--cyan); }
-.note-filter { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; color: var(--muted); font-size: 12px; }
-.note-filter .custom-select { width: 150px; }
+.note-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 150px)); gap: 10px; margin-bottom: 10px; }
+.note-filters label { display: grid; gap: 4px; min-width: 0; color: var(--muted); font-size: 12px; }
+.note-period-nav { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.note-period-nav span { flex: 1; text-align: center; color: var(--muted); font-size: 12px; }
+.note-period-nav .btn { padding: 6px 10px; font-size: 12px; }
 .note-actions { display: flex; flex: 0 0 auto; gap: 8px; align-items: flex-start; }
 .note-actions button { min-width: 24px; min-height: 24px; }
 @media (max-width: 520px) {

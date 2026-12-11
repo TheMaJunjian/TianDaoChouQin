@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <title>天道酬勤 · 系统面板</title>
-<link rel="stylesheet" href="styles.css?v=20261115-4">
+<link rel="stylesheet" href="styles.css?v=20261211-3">
 </head>
 <body>
 <div class="scanline"></div>
@@ -205,10 +205,12 @@
         </div>
         <div class="backup-path-control" id="folderPathControl">
           <p class="backup-meta" id="folderUpdateLocation" role="status">更新位置：尚未选择</p>
+          <button type="button" class="btn ghost hidden" id="viewFolderPath" aria-label="查看上次更新文件夹的位置">查看位置</button>
           <button type="button" class="btn ghost" id="changeFolderPath" aria-label="更改更新文件夹路径">更改路径</button>
         </div>
         <div class="backup-path-control" id="folderImportPathControl">
           <p class="backup-meta" id="folderImportLocation" role="status">导入位置：尚未选择</p>
+          <button type="button" class="btn ghost hidden" id="viewImportFolderPath" aria-label="查看上次导入文件夹的位置">查看位置</button>
           <button type="button" class="btn ghost" id="changeImportFolderPath" aria-label="更改导入文件夹路径">更改路径</button>
         </div>
         <p class="backup-meta" id="backupLocationHint" role="status">更新和导入直接使用上次路径，首次使用时选择文件夹。</p>
@@ -234,7 +236,7 @@
       <h2>今日结算</h2>
       <div class="date-nav">
         <button type="button" class="btn ghost" id="prevDay">◀ 前一日</button>
-        <input type="date" id="viewDate">
+        <input type="date" id="viewDate" aria-label="结算日期">
         <button type="button" class="btn ghost" id="nextDay">后一日 ▶</button>
       </div>
       <div class="timeline-ruler" id="timelineRuler" aria-label="左右滑块选择开始和结束时间以放大时间块，不能交叉；吸附当前金色备注线或日志中点时保持现有缩放范围，继续拖动可脱离吸附，双击恢复全天">
@@ -261,13 +263,26 @@
         </div>
       </section>
 
-      <section class="card" data-hint="备注按全部日期归类。点击整条备注（包括时间和空白处）可修改，点对勾选择技能和小时数后完成；回收站中的备注可复制或恢复。已计入的技能小时会保留。">
+      <section class="card" data-hint="备注按记录日期筛选。可查看全部日期、结算日期当天、所在周或所在月。点击备注可修改，点对勾可完成，回收站中的备注可复制或恢复。">
         <h2>备注 · <span id="noteCountLabel"></span></h2>
-        <label class="note-filter"><span>查看</span><select id="noteFilter" aria-label="备注分类">
-          <option value="pending">未完成</option>
-          <option value="completed">已完成</option>
-          <option value="trash">回收站</option>
-        </select></label>
+        <div class="note-filters">
+          <label><span>状态</span><select id="noteFilter" aria-label="备注分类">
+            <option value="pending">未完成</option>
+            <option value="completed">已完成</option>
+            <option value="trash">回收站</option>
+          </select></label>
+          <label><span>记录日期</span><select id="notePeriod" aria-label="备注时间范围">
+            <option value="all">全部日期</option>
+            <option value="day">按天</option>
+            <option value="week">按周</option>
+            <option value="month">按月</option>
+          </select></label>
+        </div>
+        <div class="note-period-nav hidden" id="notePeriodNav" role="group" aria-label="备注周期导航">
+          <button type="button" class="btn ghost" id="prevNotePeriod">前一天</button>
+          <span id="noteRangeLabel" role="status"></span>
+          <button type="button" class="btn ghost" id="nextNotePeriod">后一天</button>
+        </div>
         <div class="log-view" id="noteView" aria-live="polite"></div>
         <div class="log-actions">
           <button type="button" class="btn ghost" id="copyNotes">复制备注</button>
@@ -492,12 +507,12 @@
 </div>
 
 <script src="backup.js?v=20261115-6"></script>
-<script src="folder-backup.js?v=20261115-6"></script>
-<script src="backup-locations.js?v=20261115-1"></script>
+<script src="folder-backup.js?v=20261211-3"></script>
+<script src="backup-locations.js?v=20261211-3"></script>
 <script src="storage.js?v=20261106-2"></script>
 <script src="backup-status.js?v=20261106-2"></script>
-<script src="history.js?v=20261115-1"></script>
+<script src="history.js?v=20261210-1"></script>
 <script src="dialogs.js?v=20261106-2"></script>
-<script src="app.js?v=20261115-7"></script>
+<script src="app.js?v=20261211-3"></script>
 </body>
 </html>
