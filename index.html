@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <title>天道酬勤 · 系统面板</title>
-<link rel="stylesheet" href="styles.css?v=20261211-3">
+<link rel="stylesheet" href="styles.css?v=20261213-1">
 </head>
 <body>
 <div class="scanline"></div>
@@ -20,6 +20,7 @@
 
 <header class="panel-header">
   <h1>天道酬勤 · 系统面板</h1>
+  <button type="button" id="practiceLinkButton" class="practice-link" title="应用联动" aria-label="应用联动" hidden><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7 .4l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7-.4l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg></button>
   <p class="ver-line ver-level">系统等级 <b id="userVersion">0.1</b></p>
   <p class="ver-line">属性点 <b id="pAttr">0</b> ｜ 成就点 <b id="pAch">0</b> ｜ 贡献点 <b id="pContrib">0</b></p>
 </header>
@@ -232,6 +233,7 @@
 
   <!-- ========== 结算 ========== -->
   <section class="tab-panel" id="tab-timeline" data-tab-panel="timeline">
+    <section class="card" id="practiceRecords" hidden></section>
     <section class="card" data-hint="结算面板：每一段被复写的时间，都会在这里显影。">
       <h2>今日结算</h2>
       <div class="date-nav">
@@ -513,6 +515,8 @@
 <script src="backup-status.js?v=20261106-2"></script>
 <script src="history.js?v=20261210-1"></script>
 <script src="dialogs.js?v=20261106-2"></script>
-<script src="app.js?v=20261211-3"></script>
+<script src="practice-link.js?v=1"></script>
+<script src="practice-growth.js?v=1"></script>
+<script src="app.js?v=20261213-1"></script>
 </body>
 </html>

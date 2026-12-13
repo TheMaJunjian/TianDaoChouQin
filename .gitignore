@@ -1,2 +1,4 @@
 # Personal backup files are local regression inputs, not public site assets.
 /data/*.json
+/portable/
+practice-link-*.json

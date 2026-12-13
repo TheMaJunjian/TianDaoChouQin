@@ -5,6 +5,7 @@
   "engines": { "node": ">=22" },
   "scripts": {
     "check": "node scripts/check.cjs",
+    "portable": "node scripts/portable.cjs",
     "test": "node --test tests/*.test.js"
   }
 }

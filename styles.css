@@ -177,7 +177,19 @@ body.polish-4 .card {
 }
 @keyframes shine { to { background-position: 300% center; } }
 
+
+.practice-link { position:absolute;right:max(12px,calc(50% - 570px));top:27px;
+  color:var(--cyan);background:transparent;border:1px solid var(--line);border-radius:6px;
+  padding:7px;cursor:pointer;line-height:0 }
+.practice-link:hover { border-color:var(--cyan) }
+.practice-warning { color:var(--warn) }
+#practiceRecords { grid-column:1/-1 }
+#practiceRecords[hidden],.practice-link[hidden] { display:none!important }
+.practice-row { display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:10px 0;border-bottom:1px solid var(--line);font-size:13px;overflow-wrap:anywhere }
+.practice-row strong { color:var(--green) }
+@media(max-width:450px){ .practice-link { position:static;vertical-align:middle;margin:8px 0 0;padding:4px 10px } }
 .panel-header {
+  position:relative;
   text-align: center;
   padding: 28px 16px 8px;
 }

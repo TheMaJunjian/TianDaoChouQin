@@ -26,7 +26,7 @@
     var database = new Promise(function (resolve) {
       try {
         var abandoned = false;
-        var request = getIndexedDB().open('tiandao.backup-locations', 1);
+        var request = getIndexedDB().open((typeof window !== 'undefined' && window.PracticeLink ? window.PracticeLink.storagePrefix : '') + 'tiandao.backup-locations', 1);
         request.onupgradeneeded = function () { request.result.createObjectStore('handles'); };
         request.onerror = request.onblocked = function () { abandoned = true; resolve(null); };
         request.onsuccess = function () {

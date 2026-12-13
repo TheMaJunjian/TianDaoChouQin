@@ -7,12 +7,13 @@
 
   /* ---------- 常量 ---------- */
   var APP_VERSION = '0.2'; // 开发者代码版本：用于识别是否有新增主线任务
-  var STORAGE_KEY = 'tiandao.state.v2';
-  var STORAGE_BACKUP_KEY = 'tiandao.state.v2.backup';
+  var practicePrefix = window.PracticeLink ? window.PracticeLink.storagePrefix : '';
+  var STORAGE_KEY = practicePrefix + 'tiandao.state.v2';
+  var STORAGE_BACKUP_KEY = STORAGE_KEY + '.backup';
   var uiStorage = TianDaoStorage.create(function () { return window.localStorage; }, STORAGE_KEY);
-  var LEGACY_ENTRIES_KEY = 'tiandao.entries.v1';
-  var LEGACY_FOCUS_KEY = 'tiandao.focus.v1';
-  var LEGACY_NAME_KEY = 'tiandao.host.v1';
+  var LEGACY_ENTRIES_KEY = practicePrefix + 'tiandao.entries.v1';
+  var LEGACY_FOCUS_KEY = practicePrefix + 'tiandao.focus.v1';
+  var LEGACY_NAME_KEY = practicePrefix + 'tiandao.host.v1';
   var GOAL_HOURS = 10000;
   var MAX_MANUAL_SKILL_HOURS = 50000;
   var DAY_MINUTES = 1440;
@@ -173,6 +174,7 @@
   var lastPrimaryRaw = null;
   var needsPrimaryRestore = false;
   var state = loadState();
+  var practice = null;
   var backupStatus = loadBackupStatus();
   var currentBackupFingerprint = TianDaoBackupStatus.fingerprint(state);
   var DEBUG_HOST_NAME = '马军健';
@@ -2285,7 +2287,7 @@
   }
 
   function effectiveHours(skill) {
-    return (Number(skill.hours) || 0) + entryHoursFor(skill.name) + completedNoteHours(skill);
+    return (Number(skill.hours) || 0) + entryHoursFor(skill.name) + completedNoteHours(skill) + (practice ? practice.ms(skill.id)/3600000 : 0);
   }
 
   function skillByName(name) {
@@ -2704,6 +2706,7 @@
           : '') +
         '</div>' +
         '<div class="skill-meta">累计 ' + h.toFixed(1) + ' 小时' +
+        (practice && practice.ms(s2.id) ? ' · 联动投入 ' + practice.summary(s2.id) : '') +
         (progressText ? ' · ' + progressText : '') + '</div>' +
         '</li>';
     }).join('');
@@ -6424,6 +6427,7 @@
 
   /* ---------- 汇总渲染 ---------- */
   function render() {
+    if (practice) { practice.update(state); }
     var list = byDate(state.viewDate);
     var filled = filledMinutes(list);
     var todayList = byDate(todayStr());
@@ -6604,5 +6608,21 @@
     renderDebugPanel();
   }
 
+  if (window.PracticeLink && window.PracticeGrowth) {
+    practice = window.PracticeGrowth.create(function () {
+      renderSkills();
+      renderHiddenSkills();
+      renderFocus();
+      if (state.ui.activeTab === 'review') { renderReview(); }
+    }, function (text) {
+      var name = String(text).trim();
+      if (!name || name.length > 24) { throw new Error('请填写 1 至 24 字的技能名称。'); }
+      if (skillByName(name)) { throw new Error('已有同名技能，请在属性页查看或恢复显示。'); }
+      if (!commitChange(function () { state.skills.push({ id: uid(), name: name, hours: 0 }); })) {
+        throw new Error('技能保存失败，请检查浏览器空间。');
+      }
+      refreshAll();
+    });
+  }
   init();
 })();
